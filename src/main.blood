@@ -1,0 +1,1467 @@
+/// The command line and the event loop.
+namespace bloodcast
+
+pub const VERSION: str = "0.1.0"
+
+priv const HELP: str = "the-octopus: a fast native launcher
+
+  the-octopus          start and stay hidden
+  the-octopus toggle   open or close it, starting it if needed
+  the-octopus toggle clipboard|projects|snippets|windows|layouts|killer|ports|tray|
+                     files|everything|emoji|quicklinks|themes|omarchy|settings
+                       the same for one of its pages
+  the-octopus run ID   do what Enter does on an item, such as run processes
+  the-octopus notes    open or close the notes window
+  the-octopus notes new|daily|ID
+                       the same with a new note, today's or a certain one
+  the-octopus show     open it, starting it if needed
+  the-octopus hide     close it
+  the-octopus quit     stop it
+"
+
+pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    provide { bloodcast.sys.Descriptors, bloodcast.win32.Win, bloodcast.mac.Mac, std.tasks.PoolTasks } {
+        let word = std.sys.Env.arg(0) ?? "start"
+        match word {
+            "start" => serve(0, "")
+            "run" => {
+                let id = std.sys.Env.arg(1) ?? ""
+                if bloodcast.sys.control_send("the-octopus", 'x', id) { 0 } else { serve(0, id) }
+            }
+            "notes" => {
+                let which = std.sys.Env.arg(1) ?? ""
+                if bloodcast.sys.control_send("the-octopus-notes", 'x', which) { 0 } else { bloodcast.notes.serve(which) }
+            }
+            "toggle" | "show" => {
+                let page = std.sys.Env.arg(1) ?? ""
+                let letter: u8 = match page {
+                    "" => word.byte(0)
+                    "clipboard" => 'c'
+                    "projects" => 'r'
+                    "snippets" => 'n'
+                    "windows" => 'w'
+                    "layouts" => 'a'
+                    "killer" | "processes" => 'p'
+                    "tray" => 'y'
+                    "ports" => 'o'
+                    "themes" => 'k'
+                    "emoji" => 'e'
+                    "files" => 'f'
+                    "everything" => 'v'
+                    "omarchy" => 'm'
+                    "quicklinks" => 'l'
+                    "settings" => 'g'
+                    _ => 0
+                }
+                if letter == 0 {
+                    std.sys.Stdio.eprintln(HELP)
+                    2
+                } else if bloodcast.sys.control_send("the-octopus", letter, "") {
+                    0
+                } else {
+                    serve(letter, "")
+                }
+            }
+            "hide" | "quit" => {
+                if bloodcast.sys.control_send("the-octopus", word.byte(0), "") {
+                    0
+                } else {
+                    std.sys.Stdio.eprintln("the-octopus: not running")
+                    1
+                }
+            }
+            _ => {
+                std.sys.Stdio.eprintln(HELP)
+                2
+            }
+        }
+    }
+}
+
+priv bundle Host = { bloodcast.wayland.System, bloodcast.draw.Disk, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+
+priv struct App {
+    window: bloodcast.wayland.Window
+    launcher: bloodcast.launcher.Launcher
+    usage: bloodcast.launcher.Usage
+    favorites: bloodcast.launcher.Favorites
+    painter: bloodcast.draw.Painter
+    open: bool = false
+    /// When it closed, in nanoseconds.
+    closed: u64 = 0
+    /// What was on the clipboard before we pasted something, to be put back.
+    before: str = ""
+    before_id: str = ""
+    bus: bloodcast.sys.Bus = bloodcast.sys.Bus.new()
+    tray: Vec<bloodcast.sources.TrayApp> = []
+    /// Open ports, and the process that has each.
+    ports: Vec<(u64, u64)> = []
+    /// Which files were asked for last, the number of that question, and when to show more of them.
+    scope: u64 = 0
+    asked: u64 = 0
+    answered: u64 = 0
+    shown_files: u64 = 0
+    /// The tray has to be asked again, once the first picture is on the screen.
+    look: bool = false
+    sample: bloodcast.sources.Sample = bloodcast.sources.Sample {}
+    /// Programs that start again as soon as their old processes are gone.
+    returning: Vec<Returning> = []
+    /// What runs was read since the panel opened. Linux does not ask; elsewhere icons come bit by bit.
+    running_known: bool = false
+    dirty: bool = false
+    /// How often the caret still blinks before it rests, so that a forgotten panel costs nothing.
+    blinks: u64 = 0
+    /// When things on the panel last moved, in nanoseconds; 0 while nothing does.
+    moved: u64 = 0
+    /// The classes of the windows used last.
+    front: Vec<str> = []
+    /// Windows we gave a place, to bring them back.
+    moved_windows: Vec<bloodcast.arrange.Moved> = []
+    /// What was typed last in other programs, and the keywords it may be, with their snippets' names.
+    typing: bloodcast.snippets.Typing = bloodcast.snippets.Typing.new()
+    keywords: Vec<str> = []
+    keyword_names: Vec<str> = []
+    /// Which snippet file they are from, and when to look for a newer one.
+    keywords_from: i64 = -1
+    keywords_until: u64 = 0
+    /// Scripts that have not answered yet.
+    asking: u64 = 0
+    /// Files are still being read.
+    finding: bool = false
+    /// Something copied passed through memory, and may have been large.
+    tidy: bool = false
+    /// The settings changed. Writing them down can take a tenth of a second, so it waits until
+    /// nothing moves.
+    unsaved: bool = false
+    /// Last applied start_at_login value (-1 until initialized).
+    autostart_state: i32 = -1
+    quit: bool = false
+}
+
+priv struct Returning { program: bloodcast.sources.Program, until: u64 }
+
+/// Stay and answer until told to quit.
+/// Opens the page `open` stands for first, or does the item `id`, if any.
+priv fn serve(open: u8, id: str) -> u8 needs { Host } {
+    bloodcast.sys.share_heap()
+    let control = match bloodcast.sys.control_listen("the-octopus") {
+        .Yes(fd) => fd
+        .AlreadyRunning => {
+            std.sys.Stdio.eprintln("the-octopus: already running")
+            return 1
+        }
+        .Failed => {
+            std.sys.Stdio.eprintln("the-octopus: cannot make the control socket in XDG_RUNTIME_DIR")
+            return 1
+        }
+    }
+    defer bloodcast.sys.control_close("the-octopus", control)
+    let window = match bloodcast.wayland.Window.open(control) {
+        .Ok(w) => w
+        .Err(why) => {
+            std.sys.Stdio.eprintln("the-octopus: $why")
+            return 1
+        }
+    }
+    let a = App {
+        window: move window
+        launcher: bloodcast.launcher.Launcher.new()
+        usage: bloodcast.launcher.Usage.load()
+        favorites: bloodcast.launcher.Favorites.load()
+        painter: bloodcast.draw.Painter.new()
+    }
+    a.launcher.picks = bloodcast.launcher.Picks.load()
+    a.launcher.home_dir = bloodcast.sys.home()
+    a.painter.hero_path = "${bloodcast.sys.data_dir()}/the-octopus/octopus-tentacle.png"
+    a.painter.icons.use_theme(icon_theme())
+    let _ = a.read_settings()
+    a.launcher.history = bloodcast.clips.History.load(a.launcher.settings.clipboard, seconds())
+    a.window.start_tray()
+    a.follow_keys()
+    if open != 0 {
+        a.command(open)
+    } else if !id.is_empty() {
+        a.run_id(id)
+    }
+    let jobs: std.sync.Channel<bloodcast.draw.Job> = std.sync.Channel.unbounded()
+    let made: std.sync.Channel<bloodcast.draw.Made> = std.sync.Channel.unbounded()
+    let asks: std.sync.Channel<(str, str)> = std.sync.Channel.unbounded()
+    let answers: std.sync.Channel<(str, str)> = std.sync.Channel.unbounded()
+    let wanted: std.sync.Channel<bloodcast.files.Ask> = std.sync.Channel.unbounded()
+    let found: std.sync.Channel<bloodcast.files.Batch> = std.sync.Channel.unbounded()
+    let ended = scope {
+        let reader = fork { bloodcast.files.answer(wanted, found) }
+        let hand = fork { make_pictures(jobs, made) }
+        let other = fork { run_scripts(asks, answers) }
+        let well = a.stay(jobs, made, asks, answers, wanted, found)
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(asks)
+        std.sync.Channel.close(wanted)
+        std.tasks.Task.join_ok(move hand)
+        std.tasks.Task.join_ok(move other)
+        std.tasks.Task.join_ok(move reader)
+        well
+    }
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move answers)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move made)
+    std.sync.Channel.release(move wanted)
+    std.sync.Channel.release(move found)
+    if !ended {
+        a.window.stop_tray()
+        std.sys.Stdio.eprintln("the-octopus: the compositor went away")
+        return 1
+    }
+    a.hide()
+    a.window.stop_tray()
+    0
+}
+
+/// Works beside the window until `jobs` is closed.
+priv fn make_pictures(jobs: std.sync.Channel<bloodcast.draw.Job>, made: std.sync.Channel<bloodcast.draw.Made>) needs { std.sys.Fs, std.tasks.Tasks } {
+    while true {
+        let next = (try std.sync.Channel.recv(jobs)).ok()
+        let .Some(job) = next else { return }
+        let _ = std.sync.Channel.send(made, bloodcast.draw.make(job))
+    }
+}
+
+/// The same for scripts of the shell: what each is for, and what it is or said.
+priv fn run_scripts(asks: std.sync.Channel<(str, str)>, answers: std.sync.Channel<(str, str)>) needs { std.sys.Process, std.tasks.Tasks } {
+    while true {
+        let next = (try std.sync.Channel.recv(asks)).ok()
+        let .Some((what, script)) = next else { return }
+        let c = std.sys.command("bash")
+        c.args = ["-lc", script]
+        c.stderr = .Null
+        let said = match (try std.sys.Process.run_status(c)).ok() {
+            .Some(out) => out.stdout
+            .None => ""
+        }
+        let _ = std.sync.Channel.send(answers, (what, said))
+    }
+}
+
+/// `false` when the window is gone.
+priv fn App.stay(mut a: App, jobs: std.sync.Channel<bloodcast.draw.Job>, made: std.sync.Channel<bloodcast.draw.Made>, asks: std.sync.Channel<(str, str)>, answers: std.sync.Channel<(str, str)>, wanted: std.sync.Channel<bloodcast.files.Ask>, found: std.sync.Channel<bloodcast.files.Batch>) -> bool needs { Host } {
+    while !a.quit {
+        a.follow_files(wanted, found)
+        while std.sync.Channel.try_recv(made).ok() is .Some(m) {
+            a.painter.pictures.take(m)
+            a.dirty = true
+        }
+        while std.sync.Channel.try_recv(answers).ok() is .Some((what, said)) {
+            a.asking -= 1
+            a.launcher.answer_omarchy(what, said)
+            a.dirty = true
+        }
+        for q in std.mem.take(mut a.launcher.questions) {
+            a.asking += 1
+            let _ = std.sync.Channel.send(asks, q.clone())
+        }
+        if a.open && a.dirty {
+            a.paint()
+        }
+        if a.open {
+            for j in a.painter.pictures.next() { let _ = std.sync.Channel.send(jobs, j.clone()) }
+        }
+        a.window.expecting = a.painter.pictures.waiting() || a.asking > 0 || a.finding
+        // The tentacle's sway never ends by itself, so it does not hold this back.
+        let still = a.moved == 0 || a.painter.calm()
+        if a.unsaved && still {
+            a.save_settings()
+        }
+        if a.open && a.look && still {
+            a.read_tray()
+        }
+        if a.tidy && !a.open {
+            a.tidy = false
+            bloodcast.sys.give_back()
+        }
+        let .Some(events) = a.window.wait() else { return false }
+        for e in events {
+            a.take(e)
+            a.launcher.seek()
+        }
+    }
+    true
+}
+
+/// Ask for the files the page needs now, and take in what was found.
+priv fn App.follow_files(mut a: App, asks: std.sync.Channel<bloodcast.files.Ask>, found: std.sync.Channel<bloodcast.files.Batch>) needs { Host } {
+    let wanted = if a.open { a.launcher.file_scope() } else { 0 }
+    if wanted != a.scope {
+        a.scope = wanted
+        a.asked += 1
+        a.launcher.files = bloodcast.files.Files.new()
+        a.shown_files = 0
+        let roots: Vec<str> = match wanted {
+            0 => []
+            1 | 5 => bloodcast.files.useful_folders(a.launcher.settings.search_folders)
+            4 => [if std.os.target() is .Windows { "C:" } else { "/" }]
+            _ => [bloodcast.sys.home()]
+        }
+        let everything = wanted >= 3
+        let _ = std.sync.Channel.send(asks, bloodcast.files.Ask { number: a.asked, roots, everything })
+    }
+    let more = false
+    while std.sync.Channel.try_recv(found).ok() is .Some(b) {
+        if b.number != a.asked { continue }
+        if b.done { a.answered = b.number }
+        a.launcher.files.take(b)
+        more = true
+    }
+    let done = a.answered == a.asked
+    if more && wanted != 0 && (done || std.sys.Clock.now() > a.shown_files) {
+        a.shown_files = std.sys.Clock.now() + 60_000_000
+        if a.launcher.refind() { a.dirty = true }
+    }
+    a.finding = !done
+    if done && more && wanted == 0 { bloodcast.sys.give_back() }
+}
+
+/// `false` when the file has a mistake in it; the settings from before stay.
+priv fn App.read_settings(mut a: App) -> bool needs { Host } {
+    let got = bloodcast.settings.load()
+    if !got.broken {
+        a.launcher.settings = got.settings.clone()
+        if a.autostart_state < 0 {
+            a.autostart_state = if got.settings.start_at_login { 1 } else { 0 }
+        }
+        a.window.clipboard.secrets = !got.settings.clipboard.skip_passwords
+        a.window.listen_to_keys(got.settings.expand_snippets)
+    }
+    !got.broken
+}
+
+priv fn App.show(mut a: App) needs { Host } {
+    if a.open {
+        return
+    }
+    let m = bloodcast.draw.MARGIN
+    let readable = a.prepare()
+    a.follow_keys()
+    a.open = a.window.show(bloodcast.draw.WIDTH + 2 * m, bloodcast.draw.HEIGHT + 2 * m, m)
+    a.look = true
+    a.dirty = true
+    a.light_caret()
+    let glass = a.launcher.material() == "glass" || a.launcher.material() == "acrylic"
+    // On macOS the blur is there at once, so the panel only fades in without it.
+    a.painter.moves.arriving = !bloodcast.sys.blurs() || (std.os.target() is .MacOs && !glass)
+    if !readable {
+        a.complain("settings.json has a mistake in it, so it was not used")
+    }
+}
+
+/// The items with a hotkey, sorted by id.
+priv fn App.hotkeys(a: App) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for id in a.launcher.settings.hotkeys.keys() {
+        out.push((a.launcher.settings.hotkeys.get(id) ?? "", id.clone()))
+    }
+    out.sort_by_key(|k| k.1.clone())
+    out
+}
+
+priv fn App.follow_keys(mut a: App) needs { Host } {
+    if !(std.os.target() is .Linux) {
+        a.window.hotkeys(a.hotkeys())
+        return
+    }
+    bloodcast.sys.dress_desktop(std.sys.Fs.read_link("/proc/self/exe") ?? "the-octopus", a.hotkeys(), a.launcher.settings.animations)
+}
+
+/// Do what Enter does on an item, opening the panel only if there is something to see.
+priv fn App.run_id(mut a: App, id: str) needs { Host } {
+    if !a.open {
+        let _ = a.prepare()
+    }
+    let .Some(item) = a.launcher.item(id) else {
+        std.sys.Stdio.eprintln("the-octopus: there is no item $id")
+        return
+    }
+    let shows = page_of(id) != 0 || id == "settings" || !item.ask.is_empty() || id.starts_with("snippet") || id.starts_with("tray:") || id.starts_with("snip:") || id.starts_with("quicklink") || a.launcher.is_omarchy_menu(id)
+    if shows {
+        a.show()
+        a.launcher.clear()
+        a.dirty = true
+    }
+    if item.ask.is_empty() { a.run(item) } else { a.launcher.confirm("run:$id", item.title, item.ask, item.title) }
+}
+
+/// Read everything again. `false` when the settings have a mistake in them.
+priv fn App.prepare(mut a: App) -> bool needs { Host } {
+    // Read again on every opening, so that new apps and projects are there at once.
+    let readable = a.read_settings()
+    a.launcher.links = bloodcast.quicklinks.Links.load()
+    a.launcher.library = bloodcast.snippets.Library.load()
+    a.launcher.omarchy.refresh()
+    let items = a.gather()
+    // The two last used windows, the newest first.
+    a.front = []
+    for w in bloodcast.sys.windows() { if a.front.len() < 2 { a.front.push(w.class.lower()) } }
+    a.launcher.target = match bloodcast.sys.active_window() {
+        .Some(w) => w.app()
+        .None => ""
+    }
+    if std.sys.Clock.now() - a.closed > a.launcher.settings.search_seconds * 1_000_000_000 {
+        a.launcher.clear()
+    }
+    a.launcher.ahead = seconds_ahead()
+    a.launcher.now = now_ns().to_u64() / 1_000_000_000
+    a.favorites = bloodcast.launcher.Favorites.load()
+    let weights = a.weigh(items)
+    a.launcher.themes = bloodcast.themes.load()
+    a.launcher.in_front = bloodcast.sources.in_front(items, a.front)
+    a.launcher.open(move items, move weights, a.favorites.ids)
+    readable
+}
+
+priv fn App.gather(a: App) -> Vec<bloodcast.sources.Item> needs { Host } {
+    let s = a.launcher.settings.clone()
+    let items = bloodcast.sources.all(s.commands, s.web)
+    // Other desktops do not tell which windows there are.
+    if std.os.target() is .Linux && !bloodcast.sys.is_hyprland() { items.retain(|i| i.id != "windows") }
+    // Only Hyprland is asked to move them so far.
+    if !(std.os.target() is .Linux) || !bloodcast.sys.is_hyprland() { items.retain(|i| i.id != "layouts" && i.section != bloodcast.arrange.SECTION) }
+    if a.launcher.omarchy.list.is_empty() {
+        items.retain(|i| i.id != "omarchy")
+    } else if s.show_omarchy {
+        for i in a.launcher.omarchy_items() { items.push(i.clone()) }
+    }
+    let open = bloodcast.sys.windows()
+    bloodcast.sources.with_windows(mut items, open)
+    for w in bloodcast.sources.window_items(open) {
+        let one = w.clone()
+        if !(std.os.target() is .Linux) {
+            // Outside Linux no icon is known by the name of a program.
+            for i in items { if i.section == bloodcast.sources.APPS && i.class == w.icon.lower() { one.icon = i.icon.clone() } }
+        }
+        items.push(one)
+    }
+    bloodcast.sources.with_tray(mut items, a.tray)
+    if !s.show_projects {
+        for i in 0..items.len() {
+            if items[i].section == bloodcast.sources.PROJECTS { items[i].page_only = true }
+        }
+    }
+    let running = a.launcher.running()
+    for i in bloodcast.sources.port_items(running, a.ports) {
+        let port = i.clone()
+        port.page_only = !s.show_ports
+        items.push(port)
+    }
+    if s.show_running {
+        for i in bloodcast.sources.program_items(running) { items.push(i.clone()) }
+    }
+    // The notes window needs a desktop with layers.
+    if !(std.os.target() is .Linux) || a.window.panel_x.on() {
+        items.retain(|i| !i.id.starts_with("notes") && i.id != "note-new" && i.id != "note-daily")
+    } else {
+        for n in bloodcast.notes.items() { items.push(n.clone()) }
+    }
+    for q in a.launcher.links.list {
+        items.push(bloodcast.sources.Item { id: "quicklink:${q.name}", title: q.name.clone(), kind: "Quicklink", section: bloodcast.sources.QUICKLINKS, verb: "Open Quicklink", icon: "glyph:link", words: q.link.clone() })
+    }
+    if s.show_snippets {
+        for n in a.launcher.library.list {
+            items.push(bloodcast.sources.Item { id: "snip:${n.name}", title: n.name.clone(), subtitle: n.keyword.clone(), kind: "Snippet", section: "Snippets", verb: "Paste", icon: "glyph:snippet", words: n.keyword.clone(), quiet: true })
+        }
+    }
+    items
+}
+
+/// Ask the tray what is in it. Until then the menus from the last time are shown.
+priv fn App.read_tray(mut a: App) needs { Host } {
+    a.look = false
+    if !(std.os.target() is .Linux) {
+        if !a.running_known {
+            a.running_known = true
+            a.read_running()
+            let items = a.gather()
+            let weights = a.weigh(items)
+            a.launcher.renew(move items, move weights)
+        }
+        a.read_icons()
+        return
+    }
+    a.read_running()
+    let now = bloodcast.sources.tray(mut a.bus)
+    let same = now.len() == a.tray.len()
+    for i in 0..now.len() {
+        if now[i].wide > 0 {
+            a.painter.icons.bring("own:tray:${now[i].key}", now[i].wide, now[i].high, now[i].pixels)
+        }
+        same = same && now[i].key == a.tray[i].key && now[i].entries.len() == a.tray[i].entries.len()
+    }
+    a.tray = now
+    let items = a.gather()
+    let weights = a.weigh(items)
+    a.launcher.renew(move items, move weights)
+    a.dirty = true
+}
+
+/// What runs and which ports are open. The page of programs reads them itself.
+priv fn App.read_running(mut a: App) needs { Host } {
+    if a.launcher.letter() == 'p' {
+        return
+    }
+    a.ports = open_ports()
+    let sample = bloodcast.sources.Sample {}
+    let list = bloodcast.sources.programs(mut sample, a.ports)
+    bloodcast.sources.dress(mut list, a.launcher.all())
+    a.launcher.fresh_programs(move list)
+}
+
+/// Ask the system for the icons of applications, once for each. A few at a time, so that typing
+/// never waits for them.
+priv fn App.read_icons(mut a: App) needs { Host } {
+    let some: u64 = 0
+    for i in a.launcher.all() {
+        if i.icon.starts_with("own:") && !a.painter.icons.has(i.icon) {
+            if some == 12 {
+                a.look = true
+                break
+            }
+            some += 1
+            let (w, h, pixels) = bloodcast.sys.icon_of(i.path)
+            a.painter.icons.bring(i.icon, w, h, pixels)
+        }
+    }
+    let rows: Vec<str> = a.launcher.view.rows.map(|r| r.icon.clone())
+    for icon in rows {
+        if icon.starts_with("own:") && icon.len() > 4 && !a.painter.icons.has(icon) && some < 24 {
+            some += 1
+            let (w, h, pixels) = bloodcast.sys.icon_of(icon[4..icon.len()].clone())
+            a.painter.icons.bring(icon, w, h, pixels)
+        }
+    }
+    a.dirty = a.dirty || some > 0
+}
+
+/// Newer numbers for the page of programs, and again in a while as long as it is open.
+priv fn App.tick(mut a: App) needs { Host } {
+    let waiting = a.returning.clone()
+    a.returning = []
+    for back in waiting {
+        let left = false
+        for pid in back.program.heads { left = left || bloodcast.sources.alive(pid, back.program.name) }
+        if !left {
+            launch(back.program.command)
+        } else if std.sys.Clock.now() < back.until {
+            a.returning.push(back.clone())
+        } else {
+            a.complain("${back.program.title} did not quit, so it was not restarted")
+        }
+    }
+    let watching = a.open && a.launcher.letter() == 'p'
+    if watching {
+        a.ports = open_ports()
+        let ports = a.ports.clone()
+        let first = a.sample.when == 0
+        let list = bloodcast.sources.programs(mut a.sample, ports)
+        bloodcast.sources.dress(mut list, a.launcher.all())
+        if std.os.target() is .MacOs {
+            for i in 0..list.len() {
+                // A program inside an application has the icon of that; the others have none.
+                let path = if list[i].heads.is_empty() { "" } else { bloodcast.mac.program_of(list[i].heads[0]) }
+                if list[i].icon.is_empty() && (try path.find(".app/")).ok() is .Some(at) { list[i].icon = "own:${path[0..at + 4]}" }
+            }
+        }
+        if std.os.target() is .Windows {
+            // Whatever is not in the start menu has an icon of its own.
+            for i in 0..list.len() {
+                if list[i].icon.is_empty() && !list[i].heads.is_empty() { list[i].icon = "own:${bloodcast.win32.program_of(list[i].heads[0].to_u32())}" }
+            }
+        }
+        a.launcher.fresh_programs(move list)
+        if !(std.os.target() is .Linux) { a.read_icons() }
+        a.dirty = true
+        a.window.tick_in(if first { 400 } else { 2000 })
+    } else if a.open {
+        // Something was ended, or the page of ports is open.
+        a.look = true
+        a.running_known = false
+        if a.launcher.letter() == 'o' { a.window.tick_in(2000) }
+    }
+    if !a.returning.is_empty() {
+        a.window.tick_in(100)
+    }
+}
+
+priv fn open_ports() -> Vec<(u64, u64)> needs { std.sys.Process, bloodcast.win32.Win } {
+    if std.os.target() is .Windows {
+        return bloodcast.win32.ports()
+    }
+    let mac = std.os.target() is .MacOs
+    let c = std.sys.command(if mac { "/usr/sbin/lsof" } else { "ss" })
+    c.args = if mac { ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"] } else { ["-Hltnp"] }
+    match (try std.sys.Process.run_status(c)).ok() {
+        .Some(out) => if mac { bloodcast.sources.listed_ports(out.stdout) } else { bloodcast.sources.listeners(out.stdout) }
+        .None => []
+    }
+}
+
+priv fn App.end(mut a: App, p: bloodcast.sources.Program, how: bloodcast.launcher.End) needs { Host } {
+    if how == .Restart && !p.service.is_empty() {
+        let c = std.sys.command("systemctl")
+        c.args = ["--user", "restart", "--no-block", p.service.clone()]
+        let _ = (try std.sys.Process.run_status(c)).ok()
+        a.tell("Restarting ${p.title}...")
+        return
+    }
+    // Ended at their heads, programs take their own children along; by force they cannot.
+    for pid in (if how == .Force { p.all } else { p.heads }) {
+        if bloodcast.sources.alive(pid, p.name) {
+            a.end_one(pid, p.name, how == .Force)
+        }
+    }
+    if how == .Restart {
+        a.returning.push(Returning { program: p.clone(), until: std.sys.Clock.now() + 5_000_000_000 })
+    }
+    a.tell(if how == .Restart { "Restarting ${p.title}..." } else if how == .Force { "${p.title} Was Forced to Quit" } else { "Asked ${p.title} to Quit" })
+    a.window.tick_in(300)
+}
+
+priv fn App.end_one(a: App, pid: u64, name: str, force: bool) needs { Host } {
+    if std.os.target() is .Windows {
+        // Programs with windows are asked through those; the others have nothing to ask.
+        let asked = false
+        if !force {
+            for w in bloodcast.sys.windows() {
+                if w.class == name {
+                    bloodcast.sys.close_window(w.address)
+                    asked = true
+                }
+            }
+        }
+        if !asked { bloodcast.win32.end(pid) }
+        return
+    }
+    let _ = (try std.sys.Process.kill(pid, if force { 9 } else { 15 })).ok()
+}
+
+priv fn App.open_tray(mut a: App, key: str) needs { Host } {
+    for i in 0..a.tray.len() {
+        if a.tray[i].key == key {
+            bloodcast.sources.tray_refresh(mut a.bus, mut a.tray[i])
+            a.launcher.show_tray(a.tray[i])
+            return
+        }
+    }
+    a.complain("It is no longer in the tray")
+}
+
+priv fn App.weigh(a: App, items: Vec<bloodcast.sources.Item>) -> Vec<u64> needs { std.sys.Clock } {
+    let (now, at) = (seconds(), hour())
+    let weights: Vec<u64> = []
+    for i in items {
+        weights.push(bloodcast.launcher.weight(a.usage.of(i.id), now, at))
+    }
+    weights
+}
+
+priv fn App.save_settings(mut a: App) needs { Host } {
+    a.unsaved = false
+    let s = a.launcher.settings.clone()
+    if bloodcast.settings.load().broken {
+        a.complain("settings.json has a mistake in it, so nothing was saved")
+    } else {
+        bloodcast.settings.save(s)
+    }
+    a.window.clipboard.secrets = !s.clipboard.skip_passwords
+    a.window.listen_to_keys(s.expand_snippets)
+    if s.expand_snippets && !a.window.hears_keys() {
+        a.complain("Snippets cannot expand yet: this account may not read the keyboard")
+    }
+    let want_auto = if s.start_at_login { 1 } else { 0 }
+    if want_auto != a.autostart_state {
+        a.autostart_state = want_auto
+        if bloodcast.sys.set_autostart(s.start_at_login) {
+            a.tell(if s.start_at_login { "Start at login enabled" } else { "Start at login disabled" })
+        } else {
+            a.complain("Could not update login startup")
+        }
+    }
+    a.launcher.history.make_room(s.clipboard)
+    a.follow_keys()
+}
+
+priv fn App.hide(mut a: App) needs { Host } {
+    a.window.hide()
+    a.window.blink_in(0)
+    a.moved = 0
+    if a.unsaved { a.save_settings() }
+    a.painter.rest()
+    a.open = false
+    a.closed = std.sys.Clock.now()
+    a.usage.seen(a.launcher.in_front.clone(), seconds(), hour())
+    a.running_known = false
+    // The index can be large, and is out of date by the next time.
+    if a.launcher.letter() == 'f' || a.launcher.letter() == 'v' { a.launcher.clear() }
+    bloodcast.sys.give_back()
+}
+
+priv fn App.paint(mut a: App) needs { Host } {
+    a.dirty = false
+    let path = a.launcher.wants_preview()
+    if !path.is_empty() { a.launcher.preview(beginning(path)) }
+    let now = std.sys.Clock.now()
+    // A late picture must not make things jump, and the first one already shows a step.
+    let since: f32 = if a.moved == 0 { 0.006 } else { (now - a.moved).to_f32() / 1_000_000_000.0 }
+    a.painter.moves.on = a.launcher.settings.animations
+    a.painter.icons.prefer_own(!a.launcher.themed_icons())
+    let (depth, screen) = a.launcher.place()
+    a.launcher.view.depth = depth
+    a.launcher.view.screen = screen
+    a.painter.follow(a.launcher.view)
+    a.moved = if a.painter.advance(if since > 0.1 { 0.1 } else { since }) { now } else { 0 }
+    let material = a.launcher.material()
+    // Without blur, sharp things behind glass would shine through the words, so it gets the soft
+    // colours of the wallpaper instead.
+    let blurs = bloodcast.sys.blurs()
+    if material != "solid" && !blurs { material = "mica" }
+    a.painter.wear(a.launcher.theme(), material, blurs, if material == "mica" { bloodcast.sys.wallpaper() } else { "" })
+    a.window.glass(blurs && (material == "glass" || material == "acrylic"), (a.painter.look.text >> 16) & 255 > 128, bloodcast.draw.MARGIN)
+    a.launcher.view.buttons = a.painter.paint(a.launcher.view, a.window.scale120)
+    a.window.present(a.painter.canvas.px, a.painter.canvas.w, a.painter.canvas.h)
+}
+
+/// The first lines of a text file; nothing of any other.
+priv fn beginning(path: str) -> str needs { std.sys.Fs } {
+    let got = std.bytes.Bytes.new()
+    let _ = try {
+        // Pipes and devices would make us wait, so only plain files are opened.
+        if std.sys.Fs.stat(path)?.kind != .File { return "" }
+        let file = std.sys.Fs.open(path, .Read)?
+        let n = std.sys.Fs.read_at(file, 0, 2000, mut got) ?? 0
+        std.sys.Fs.close(move file) ?? ()
+        n
+    } catch { _ => 0 }
+    let bytes = (move got).into_vec()
+    for b in bytes {
+        if b == 0 { return "" }
+    }
+    let text = std.text.from_utf8_lossy(bytes)
+    // The last letter may be cut in half; a file with more broken ones is no text.
+    if text[0..text.floor_char_boundary(if text.len() > 8 { text.len() - 8 } else { text.len() })].contains("\u{fffd}") { "" } else { text }
+}
+
+/// Do what a letter from `bloodcast toggle` and friends asks for.
+priv fn App.command(mut a: App, c: u8) needs { Host } {
+    match c {
+        't' => if a.open { a.hide() } else { a.show() }
+        's' => a.show()
+        'h' => a.hide()
+        'q' => a.quit = true
+        _ => {
+            if a.open && a.launcher.letter() == c {
+                a.hide()
+                return
+            }
+            a.show()
+            a.turn_to(c)
+            a.dirty = true
+        }
+    }
+}
+
+priv fn App.turn_to(mut a: App, page: u8) needs { Host } {
+    match page {
+        'c' => a.launcher.show_clips()
+        'n' => a.launcher.show_snippets()
+        'r' => a.launcher.show_section(bloodcast.sources.PROJECTS, "Search recent projects...")
+        'w' => a.launcher.show_section(bloodcast.sources.WINDOWS, "Search windows...")
+        'a' => a.launcher.show_section(bloodcast.arrange.SECTION, "Search window layouts...")
+        'y' => a.launcher.show_section(bloodcast.sources.TRAY, "Search tray menus...")
+        'o' => {
+            a.launcher.show_section(bloodcast.sources.PORTS, "Search open ports...")
+            a.window.tick_in(2000)
+        }
+        'g' => a.launcher.show_settings()
+        'l' => a.launcher.show_section(bloodcast.sources.QUICKLINKS, "Search quicklinks...")
+        'f' => {
+            a.launcher.newest = bloodcast.files.recent(bloodcast.files.useful_folders(a.launcher.settings.search_folders), 40)
+            a.launcher.show_files()
+        }
+        'v' => {
+            a.launcher.newest = bloodcast.files.recent(bloodcast.files.useful_folders(a.launcher.settings.search_folders), 40)
+            a.launcher.show_everything()
+        }
+        'k' => a.launcher.show_themes()
+        'b' => a.launcher.show_section(bloodcast.sources.NOTES, "Search notes...")
+        'm' => a.launcher.show_omarchy("")
+        'e' => {
+            a.launcher.often = a.usage.best("emoji:", seconds(), hour(), 16)
+            a.launcher.show_emoji()
+        }
+        'p' => {
+            a.launcher.show_programs()
+            a.sample = bloodcast.sources.Sample {}
+            a.tick()
+        }
+        _ => {}
+    }
+}
+
+/// The caret stays lit while the person types, then blinks for half a minute.
+priv fn App.light_caret(mut a: App) needs { Host } {
+    a.dirty = a.dirty || a.painter.caret_off
+    a.painter.caret_off = false
+    a.blinks = 56
+    a.window.blink_in(530)
+}
+
+priv fn App.take(mut a: App, e: bloodcast.wayland.Event) needs { Host } {
+    match e {
+        .Command(c) => {
+            // From 128 on they are the hotkeys, outside Linux.
+            let keys = a.hotkeys()
+            if c < 128 { a.command(c) } else if (c - 128).to_u64() < keys.len() { a.run_id(keys[(c - 128).to_u64()].1.clone()) }
+        }
+        .Run(id) => a.run_id(id)
+        .Copied { form, data } => a.keep(form, data)
+        .Emptied => a.hold_on()
+        .Alarm => {
+            a.put_back()
+            a.launcher.view.toast = ""
+            a.dirty = true
+        }
+        .Tick => a.tick()
+        .Heard(typed) => a.follow_typing(typed)
+        _ if !a.open => {}
+        .Dismiss => a.hide()
+        .Redraw => a.dirty = true
+        .Frame => a.dirty = a.dirty || a.moved != 0
+        .Release => {}
+        .Blink => {
+            a.painter.caret_off = !a.painter.caret_off && a.blinks > 0
+            a.dirty = true
+            if a.blinks > 0 {
+                a.blinks -= 1
+                a.window.blink_in(530)
+            }
+        }
+        .Key { sym, mods, typed } => {
+            a.light_caret()
+            a.act(a.launcher.key(sym, mods, typed))
+        }
+        .Move { x, y } => a.act(a.launcher.hover(x, y))
+        .Click { x, y } => {
+            a.light_caret()
+            a.act(a.launcher.click(x, y))
+        }
+        .Scroll(by) => a.act(a.launcher.wheel(by))
+    }
+}
+
+priv fn App.act(mut a: App, act: bloodcast.launcher.Act) needs { Host } {
+    match act {
+        .None => {}
+        .Redraw => a.dirty = true
+        .Hide => a.hide()
+        .Copy(text) => {
+            a.window.set_clipboard(text)
+            a.dirty = true
+        }
+        .Paste => {
+            let text = a.window.copied_text()
+            if !text.is_empty() {
+                a.act(a.launcher.insert(text))
+            }
+        }
+        .Do { action, id } => a.carry(action, id)
+        .Save(said) => if a.launcher.library.save() { a.tell(said) } else { a.complain(UNREADABLE) }
+        .Use { text, answers, paste } => a.use_snippet(text, answers, paste)
+        .Import(path) => a.import_from(path)
+        .Export(list) => a.export(list)
+        .UseClip { id, paste } => a.use_clip(id, paste)
+        .PinClip(id) => {
+            a.launcher.history.pin(id)
+            a.launcher.reclip()
+            a.tell("Entry Updated")
+        }
+        .DeleteClip(id) => {
+            a.launcher.history.remove(id)
+            a.launcher.reclip()
+            a.tell("Entry Deleted")
+        }
+        .DeleteClips => {
+            a.launcher.history.clear()
+            a.launcher.reclip()
+            a.tell("Entries Deleted")
+        }
+        .SaveSettings => {
+            a.unsaved = true
+            a.dirty = true
+        }
+        .Say(text) => a.copy_text(text)
+        .SayAndHide(text) => {
+            a.keep_ours(text)
+            a.launcher.clear()
+            a.hide()
+        }
+        .End { program, how } => a.end(program, how)
+        .Quit { key, how } => {
+            if a.launcher.behind(key) is .Some(p) { a.end(p, how) }
+        }
+        .SaveLinks(said) => {
+            if a.launcher.links.save() { a.tell(said) } else { a.complain("quicklinks.json has a mistake in it, so nothing was saved") }
+            a.look = true
+        }
+        .OpenLink { link, with, answers } => a.open_link(link, with, answers)
+        .Shell(command) => {
+            a.launcher.clear()
+            a.hide()
+            launch(["bash", "-lc", command.clone()])
+        }
+        .CopyFile(path) => {
+            a.window.set_clipboard_data("text/uri-list", std.bytes.of_str("file://${bloodcast.snippets.percent(path).replace("%2F", "/")}\r\n"))
+            a.tell("File Copied")
+        }
+        .UseEmoji { text, paste } => {
+            a.usage.add("emoji:$text", seconds(), hour())
+            a.use_snippet(text, [], paste)
+        }
+        .Wear => a.dirty = true
+        .OpenSettings => {
+            let dir = bloodcast.snippets.library_dir()
+            std.sys.Fs.make_dir_all("$dir/themes") ?? ()
+            a.hide()
+            launch(["xdg-open", dir])
+        }
+        .ClickTray { app, entry } => {
+            a.launcher.clear()
+            a.hide()
+            let _ = a.window.settle()
+            bloodcast.sources.tray_click(mut a.bus, app, entry, seconds())
+        }
+        .Open(link) => {
+            a.hide()
+            launch(["xdg-open", link.clone()])
+        }
+    }
+}
+
+/// Carry out one of the actions in `launcher/actions.blood`.
+priv fn App.carry(mut a: App, action: str, id: str) needs { Host } {
+    let .Some(item) = a.launcher.item(id) else { return }
+    if action == "run" && a.launcher.at_root() && a.launcher.picks.learn(a.launcher.view.field.text, id) { a.launcher.picks.save() }
+    match action {
+        "run" => a.run(item)
+        "tray-menu" => a.open_tray(item.tray)
+        "focus" => a.switch_to(item.open[0])
+        "close" => {
+            for w in item.open { bloodcast.sys.close_window(w) }
+            a.hide()
+        }
+        "reveal" => {
+            a.hide()
+            launch(["xdg-open", folder_of(item.path)])
+        }
+        "copy-name" => a.copy_text(item.title)
+        "copy-path" => a.copy_text(item.path)
+        "favorite" => {
+            let now = a.favorites.toggle(id)
+            a.favorites.save()
+            a.tell(if now { "Added to Favorites" } else { "Removed from Favorites" })
+        }
+        "favorite-up" | "favorite-down" => {
+            a.favorites.shift(id, action == "favorite-down")
+            a.favorites.save()
+        }
+        "forget" => {
+            a.usage.forget(id)
+            a.launcher.picks.forget(id)
+            a.launcher.picks.save()
+            a.tell("Ranking Reset")
+        }
+        _ => {}
+    }
+    if a.open && a.launcher.at_root() {
+        let weights = a.weigh(a.launcher.all())
+        a.launcher.refresh(move weights, a.favorites.ids)
+    }
+    a.dirty = true
+}
+
+priv fn App.copy_text(mut a: App, text: str) needs { Host } {
+    a.keep_ours(text)
+    a.tell("Copied to Clipboard")
+}
+
+/// Say what happened at the bottom, for a moment.
+priv fn App.tell(mut a: App, what: str) needs { Host } {
+    a.launcher.view.toast = what.clone()
+    a.launcher.view.failed = false
+    a.window.wake_in(3000)
+    a.dirty = true
+}
+
+/// Say what went wrong.
+priv fn App.complain(mut a: App, what: str) needs { Host } {
+    a.tell(what)
+    a.launcher.view.failed = true
+}
+
+/// A folder itself, or the folder a file is in.
+priv fn folder_of(path: str) -> str needs { std.sys.Fs } {
+    let folder = try { std.sys.Fs.stat(path)?.kind == .Dir } catch { _ => false }
+    if folder {
+        return path.clone()
+    }
+    let parts: Vec<str> = path.split("/")
+    path[0..path.len() - parts[parts.len() - 1].len()].clone()
+}
+
+/// The letter of the page a command opens, or 0.
+priv fn page_of(id: str) -> u8 {
+    match id {
+        "clipboard" => 'c'
+        "projects" => 'r'
+        "windows" => 'w'
+        "layouts" => 'a'
+        "processes" => 'p'
+        "tray" => 'y'
+        "ports" => 'o'
+        "themes" => 'k'
+        "emoji" => 'e'
+        "files" => 'f'
+        "everything" => 'v'
+        "notes-search" => 'b'
+        "omarchy" => 'm'
+        "quicklinks" => 'l'
+        _ => 0
+    }
+}
+
+priv fn App.run(mut a: App, item: bloodcast.sources.Item) needs { Host } {
+    let page = page_of(item.id)
+    if item.id.starts_with("tray:") {
+        a.usage.add(item.id, seconds(), hour())
+        a.open_tray(item.tray)
+        return
+    }
+    if page != 0 {
+        a.usage.add(item.id, seconds(), hour())
+        a.turn_to(page)
+        return
+    }
+    if item.id == "settings" {
+        a.launcher.show_settings()
+        return
+    }
+    if item.id.starts_with("snip:") {
+        a.usage.add(item.id, seconds(), hour())
+        a.act(a.launcher.use_named(item.title))
+        return
+    }
+    if item.id == "notes" || item.id.starts_with("note:") || item.id == "note-new" || item.id == "note-daily" {
+        a.usage.add(item.id, seconds(), hour())
+        a.launcher.clear()
+        a.hide()
+        let which = match item.id {
+            "notes" => ""
+            "note-new" => "new"
+            "note-daily" => "daily"
+            _ => item.id[5..item.id.len()].clone()
+        }
+        launch([std.sys.Fs.read_link("/proc/self/exe") ?? "the-octopus", "notes", which])
+        return
+    }
+    if item.id.starts_with("omarchy:") {
+        a.usage.add(item.id, seconds(), hour())
+        a.act(a.launcher.use_omarchy(item.id[8..item.id.len()].clone()))
+        return
+    }
+    if item.id.starts_with("layout:") {
+        a.usage.add(item.id, seconds(), hour())
+        if a.open {
+            a.launcher.clear()
+            a.hide()
+            let _ = a.window.settle()
+        }
+        let _ = bloodcast.arrange.arrange(item.id[7..item.id.len()].clone(), mut a.moved_windows)
+        return
+    }
+    if item.id.starts_with("window:") {
+        a.switch_to(item.id[7..item.id.len()].clone())
+        return
+    }
+    if item.id.starts_with("snippet") {
+        a.usage.add(item.id, seconds(), hour())
+        a.launcher.now = seconds()
+        match item.id {
+            "snippets" => a.launcher.show_snippets()
+            "snippets-export" => a.export(a.launcher.library.list)
+            _ => {
+                let _ = a.launcher.snippet_act(item.id, 0)
+            }
+        }
+        return
+    }
+    if item.id == "quicklink-new" {
+        a.launcher.write_link(.None, bloodcast.quicklinks.Quicklink { name: "", link: "" })
+        return
+    }
+    if item.id.starts_with("quicklink:") {
+        a.usage.add(item.id, seconds(), hour())
+        a.act(a.launcher.use_link(item.title))
+        return
+    }
+    if item.id.starts_with("fallback:") && item.run.is_empty() {
+        let typed = a.launcher.view.field.text.clone()
+        a.turn_to(page_of(item.id[9..item.id.len()].clone()))
+        let _ = a.launcher.insert(typed)
+        return
+    }
+    let query = bloodcast.snippets.percent(a.launcher.view.field.text.trim())
+    a.launcher.clear()
+    a.hide()
+    a.usage.add(item.id, seconds(), hour())
+    if item.id == "quit" {
+        a.quit = true
+    } else if !item.run.is_empty() {
+        launch(item.run.map(|w| w.replace("{query}", query)))
+    }
+}
+
+priv fn App.switch_to(mut a: App, address: str) needs { Host } {
+    a.launcher.clear()
+    a.hide()
+    // The compositor gives the keyboard back only once our window is gone.
+    let _ = a.window.settle()
+    bloodcast.sys.focus_window(address)
+}
+
+// ---- clipboard history
+
+/// Somebody copied something.
+priv fn App.keep(mut a: App, form: str, data: Vec<u8>) needs { Host } {
+    let rules = a.launcher.settings.clipboard.clone()
+    a.launcher.history.current = ""
+    if form.is_empty() || !rules.record || (form.starts_with("image/") && !rules.pictures) {
+        return
+    }
+    let app = match bloodcast.sys.active_window() {
+        .Some(w) => w.app()
+        .None => ""
+    }
+    for skip in rules.skip_apps {
+        if !skip.is_empty() && app.lower().contains(skip.lower()) {
+            return
+        }
+    }
+    a.launcher.history.add(form, data, app, seconds())
+    a.launcher.history.make_room(rules)
+    a.tidy = true
+    if a.open {
+        a.launcher.reclip()
+        a.dirty = true
+    }
+}
+
+/// The clipboard went empty: its program closed, so we hand out the copy from now on.
+priv fn App.hold_on(mut a: App) needs { Host } {
+    if a.launcher.settings.clipboard.keep_after_close && a.window.vacant() {
+        let id = a.launcher.history.current.clone()
+        let _ = a.offer(id)
+    }
+}
+
+/// Put a clip on the clipboard again.
+priv fn App.offer(mut a: App, id: str) -> Option<bloodcast.clips.Clip> needs { Host } {
+    let .Some(at) = a.launcher.history.place(id) else { return .None }
+    let c = a.launcher.history.list[at].clone()
+    let data = a.launcher.history.body(c)
+    if data.is_empty() {
+        return .None
+    }
+    if c.mime.starts_with("text/plain") {
+        a.window.set_clipboard(std.text.from_utf8_lossy(data))
+    } else {
+        a.window.set_clipboard_data(c.mime, data)
+    }
+    a.launcher.history.current = id.clone()
+    .Some(c)
+}
+
+priv fn App.use_clip(mut a: App, id: str, paste: bool) needs { Host } {
+    let .Some(c) = a.offer(id) else {
+        a.complain("This entry's file is gone")
+        return
+    }
+    // It moves to the top, as if it had been copied just now.
+    a.launcher.history.add(c.mime, a.launcher.history.body(c), c.app, seconds())
+    a.launcher.clear()
+    a.hide()
+    if !paste {
+        return
+    }
+    let picture = !c.mime.starts_with("text/plain")
+    if !picture {
+        a.window.set_marked(std.text.from_utf8_lossy(a.launcher.history.body(c)))
+    }
+    let _ = a.window.settle()
+    std.sys.Clock.sleep(std.time.millis(60))
+    let _ = a.window.press_paste(picture, 0)
+}
+
+// ---- snippets
+
+priv const UNREADABLE: str = "snippets.json has a mistake in it, so nothing was saved"
+
+/// Somebody types in another program. Replace a keyword as soon as it is complete.
+priv fn App.follow_typing(mut a: App, typed: str) needs { Host } {
+    if typed.is_empty() || a.open {
+        a.typing.forget()
+        return
+    }
+    if typed == "\u{8}" {
+        a.typing.back()
+        return
+    }
+    if a.typing.is_empty() { a.read_keywords() }
+    let .Some(hit) = a.typing.add(typed, a.keywords) else { return }
+    let name = a.keyword_names[hit.at].clone()
+    // The program below hears the last key at the same moment as we do, and has to be first.
+    std.sys.Clock.sleep(std.time.millis(12))
+    if !a.window.erase(hit.erase) {
+        return
+    }
+    a.launcher.ahead = seconds_ahead()
+    a.usage.add("snip:$name", seconds(), hour())
+    match a.launcher.expansion(name) {
+        .Some(text) => a.use_snippet("$text${hit.tail}", [], true)
+        // Something has to be asked first.
+        .None => {
+            a.show()
+            a.launcher.clear()
+            a.act(a.launcher.use_named(name))
+        }
+    }
+}
+
+/// The snippets may be edited by others at any time, so their file is looked at now and then.
+priv fn App.read_keywords(mut a: App) needs { Host } {
+    if std.sys.Clock.now() < a.keywords_until {
+        return
+    }
+    a.keywords_until = std.sys.Clock.now() + 2_000_000_000
+    let changed: i64 = try { std.sys.Fs.stat("${bloodcast.snippets.library_dir()}/snippets.json")?.modified.ns } catch { _ => 0 }
+    if changed == a.keywords_from {
+        return
+    }
+    a.keywords_from = changed
+    a.launcher.library = bloodcast.snippets.Library.load()
+    a.keywords = []
+    a.keyword_names = []
+    for s in a.launcher.library.list {
+        if !s.keyword.is_empty() {
+            a.keywords.push(s.keyword.clone())
+            a.keyword_names.push(s.name.clone())
+        }
+    }
+}
+
+/// Fill in a snippet and hand it over.
+priv fn App.use_snippet(mut a: App, text: str, answers: Vec<(str, str)>, paste: bool) needs { Host } {
+    let old = a.window.copied_text()
+    let old_id = a.launcher.history.current.clone()
+    let c = bloodcast.snippets.Context {
+        clipboard: a.recent(old)
+        selection: a.window.marked_text()
+        now: now_ns()
+        ahead: a.launcher.ahead
+        seed: random()
+        answers: answers.clone()
+        others: a.launcher.library.list.clone()
+    }
+    let done = bloodcast.snippets.fill(text, c)
+    let over = a.open
+    if over {
+        a.launcher.clear()
+        a.hide()
+    }
+    if !paste {
+        a.keep_ours(done.text)
+        return
+    }
+    a.window.set_clipboard(done.text)
+    a.window.set_marked(done.text)
+    // The window below needs a moment to get the keyboard back.
+    let _ = a.window.settle()
+    if over { std.sys.Clock.sleep(std.time.millis(60)) }
+    if a.window.press_paste(false, done.back) {
+        a.before = old
+        a.before_id = old_id
+        a.window.wake_in(700)
+    }
+}
+
+priv fn App.open_link(mut a: App, link: str, with: str, answers: Vec<(str, str)>) needs { Host } {
+    let c = bloodcast.snippets.Context {
+        clipboard: a.recent(a.window.copied_text())
+        selection: a.window.marked_text()
+        now: now_ns()
+        ahead: a.launcher.ahead
+        seed: random()
+        answers: answers.clone()
+    }
+    let to = bloodcast.quicklinks.finished(link, c, bloodcast.sys.home())
+    a.launcher.clear()
+    a.hide()
+    launch(if with.is_empty() { ["xdg-open", to] } else { [with.clone(), to] })
+}
+
+/// The texts copied last, for `{clipboard offset=1}`.
+priv fn App.recent(a: App, now: str) -> Vec<str> needs { Host } {
+    let out: Vec<str> = [now.clone()]
+    let n = a.launcher.history.list.len()
+    for k in 0..n {
+        let c = a.launcher.history.list[n - 1 - k].clone()
+        if out.len() < 20 && c.mime.starts_with("text/plain") && c.id != a.launcher.history.current {
+            out.push(std.text.from_utf8_lossy(a.launcher.history.body(c)))
+        }
+    }
+    out
+}
+
+/// Copy a text of our own, which belongs in the history like any other.
+priv fn App.keep_ours(mut a: App, text: str) needs { Host } {
+    a.window.set_clipboard(text)
+    a.launcher.history.add("text/plain;charset=utf-8", std.bytes.of_str(text), "The Octopus", seconds())
+}
+
+/// Give the clipboard back what our paste pushed off it.
+priv fn App.put_back(mut a: App) needs { Host } {
+    if (!a.before.is_empty() || !a.before_id.is_empty()) && a.window.holding() {
+        if a.offer(a.before_id).is_none() && !a.before.is_empty() {
+            a.window.set_clipboard(a.before)
+        }
+    }
+    a.before = ""
+    a.before_id = ""
+}
+
+priv fn App.import_from(mut a: App, path: str) needs { Host } {
+    let home = bloodcast.sys.home()
+    let file = if path.starts_with("~/") { "$home${path[1..path.len()]}" } else { path.clone() }
+    let text = (try std.sys.Fs.read_text(file)).ok()
+    let .Some(json) = text else {
+        a.complain("There is no such file")
+        return
+    }
+    let .Some(list) = bloodcast.snippets.read_snippets(json) else {
+        a.complain("This file has no snippets in it")
+        return
+    }
+    let added = a.launcher.library.merge(list)
+    a.launcher.show_snippets()
+    if !a.launcher.library.save() {
+        a.complain(UNREADABLE)
+    } else {
+        a.tell(if added == 1 { "1 Snippet Imported" } else { "$added Snippets Imported" })
+    }
+}
+
+priv fn App.export(mut a: App, list: Vec<bloodcast.snippets.Snippet>) needs { Host } {
+    let c = bloodcast.snippets.Context { now: now_ns(), ahead: a.launcher.ahead }
+    let name = bloodcast.snippets.fill("Snippets {date format=\"yyyy-MM-dd HH.mm.ss\"}.json", c).text
+    bloodcast.launcher.replace_file("${bloodcast.sys.home()}/Downloads", name, bloodcast.snippets.write_snippets(list))
+    a.tell("Exported to Downloads")
+}
+
+priv fn now_ns() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns }
+
+/// How far local time is ahead of UTC.
+pub fn seconds_ahead() -> i64 needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: now_ns() }
+    let here = std.time.local(t) ?? std.time.utc(t)
+    let there = std.time.utc(t)
+    let days = std.time.days_from_civil(here.date) - std.time.days_from_civil(there.date)
+    let hours = here.time.hour.to_i64() - there.time.hour.to_i64()
+    let minutes = here.time.minute.to_i64() - there.time.minute.to_i64()
+    days * 86400 + hours * 3600 + minutes * 60
+}
+
+priv fn random() -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let v = std.sys.Clock.now()
+    let got = std.bytes.Bytes.new()
+    let done = try {
+        let file = std.sys.Fs.open("/dev/urandom", .Read)?
+        let n = std.sys.Fs.read_at(file, 0, 8, mut got) ?? 0
+        std.sys.Fs.close(move file) ?? ()
+        n
+    } catch { _ => 0 }
+    if done == 8 {
+        for b in (move got).into_vec() {
+            v = (v << 8) ^ (v >> 56) ^ b.to_u64()
+        }
+    }
+    v
+}
+
+/// Start a program that outlives us. `setsid -f` leaves at once, so nothing is left to clean up.
+/// `uwsm-app`, where there is one, gives the program a place of its own in the session.
+pub fn launch(run: Vec<str>) needs { std.sys.Process, std.sys.Fs, bloodcast.win32.Win } {
+    if std.os.target() is .Windows {
+        let opens = run[0] == "xdg-open" || run[0] == "open"
+        // Editors come as scripts, which need the shell to run them.
+        let script = run[0] == "code" || run[0] == "code-insiders" || run[0] == "codium" || run[0] == "cursor" || run[0] == "windsurf"
+        let args: Vec<str> = if script { ["/c", run[0].clone()] } else { [] }
+        for i in (if opens { 2u64 } else { 1 })..run.len() { args.push(run[i].clone()) }
+        bloodcast.win32.start(if opens { run[1].replace("/", "\\") } else if script { "cmd.exe" } else { run[0].clone() }, args, script || run[0] == "shutdown.exe")
+        return
+    }
+    if std.os.target() is .MacOs {
+        let c = std.sys.command("/bin/sh")
+        // The shell leaves at once, so nothing is left to clean up.
+        c.args = ["-c", "\"$@\" &", "sh"]
+        // Older ones have no `env -C`.
+        let skip: u64 = if run.len() > 3 && run[0] == "env" && run[1] == "-C" { 3 } else { 0 }
+        if skip > 0 { c.args = ["-c", "cd \"$0\"; \"$@\" &", run[2].clone()] }
+        if run.len() > 2 && run[0] == "osascript" {
+            let script = run[2].clone()
+            for i in 3..run.len() { script = "$script ${run[i]}" }
+            for word in ["osascript", "-e", script] { c.args.push(word.clone()) }
+        } else {
+            if run.len() > skip { c.args.push(if run[skip] == "xdg-open" { "open" } else { run[skip].clone() }) }
+            for i in skip + 1..run.len() { c.args.push(run[i].clone()) }
+        }
+        c.stdout = .Null
+        c.stderr = .Null
+        let _ = (try std.sys.Process.run_status(c)).ok()
+        return
+    }
+    let c = std.sys.command("setsid")
+    c.args = if std.sys.Fs.exists("/usr/bin/uwsm-app") ?? false { ["-f", "uwsm-app", "--"] } else { ["-f"] }
+    for word in run {
+        c.args.push(word.clone())
+    }
+    c.stdout = .Null
+    c.stderr = .Null
+    let _ = (try std.sys.Process.run_status(c)).ok()
+}
+
+/// The hour of the day here.
+priv fn hour() -> u64 needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: now_ns() }
+    (std.time.local(t) ?? std.time.utc(t)).time.hour.to_u64()
+}
+
+priv fn seconds() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+
+/// The icon theme chosen for the desktop.
+priv fn icon_theme() -> str needs { std.sys.Process } {
+    if !(std.os.target() is .Linux) {
+        return "hicolor"
+    }
+    let c = std.sys.command("gsettings")
+    c.args = ["get", "org.gnome.desktop.interface", "icon-theme"]
+    match (try std.sys.Process.run_status(c)).ok() {
+        .Some(out) => out.stdout.trim().replace("'", "")
+        .None => "hicolor"
+    }
+}

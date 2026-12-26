@@ -1,0 +1,300 @@
+/// Shapes on premultiplied ARGB pixels. Colours passed in are straight ARGB.
+namespace bloodcast.draw
+
+@derive(std.Default)
+pub struct Canvas {
+    pub w: i32 = 0
+    pub h: i32 = 0
+    pub px: Vec<u32> = []
+    /// Only rows from `top` up to `bottom` are drawn on.
+    pub top: i32 = 0
+    pub bottom: i32 = 0
+}
+
+pub fn Canvas.new(w: i32, h: i32) -> Canvas {
+    Canvas { w, h, px: Vec.filled((w * h).to_u64(), 0u32), bottom: h }
+}
+
+/// Lay `color` over `below`; `cover` is 0 to 255.
+@inline
+pub fn over(below: u32, color: u32, cover: u32) -> u32 {
+    let a = (color >> 24) * cover / 255
+    // 255 is all of it, which is 256 parts here.
+    mixed_pixel(below, color | 0xff000000, a + (a >> 7))
+}
+
+/// Distance from the edge of a rounded box to a pixel centre; negative inside.
+priv fn round_box(x: i32, y: i32, x0: i32, y0: i32, x1: i32, y1: i32, r: f32) -> f32 {
+    let half_w = (x1 - x0).to_f32() / 2.0
+    let half_h = (y1 - y0).to_f32() / 2.0
+    let dx = std.f32.abs(x.to_f32() + 0.5 - x0.to_f32() - half_w) - half_w + r
+    let dy = std.f32.abs(y.to_f32() + 0.5 - y0.to_f32() - half_h) - half_h + r
+    let ox = if dx > 0.0 { dx } else { 0.0 }
+    let oy = if dy > 0.0 { dy } else { 0.0 }
+    let most = if dx > dy { dx } else { dy }
+    std.f32.sqrt(ox * ox + oy * oy) + (if most < 0.0 { most } else { 0.0 }) - r
+}
+
+/// How much of a pixel lies inside an edge at `distance`, 0 to 255.
+priv fn coverage(distance: f32) -> u32 {
+    let part = 0.5 - distance
+    if part <= 0.0 { 0 } else if part >= 1.0 { 255 } else { (part * 255.0).to_u32() }
+}
+
+priv fn within(v: i32, least: i32, most: i32) -> i32 {
+    if v < least { least } else if v > most { most } else { v }
+}
+
+/// A filled box from `x0`, `y0` up to but not including `x1`, `y1`.
+pub fn Canvas.fill(mut c: Canvas, x0: i32, y0: i32, x1: i32, y1: i32, r: f32, color: u32) {
+    let round = if r > 0.0 { r.to_i32() + 2 } else { 0 }
+    let a = color >> 24
+    for y in within(y0, c.top, c.bottom)..within(y1, c.top, c.bottom) {
+        let row = (y * c.w).to_u64()
+        // Only the corners have pixels that are partly inside.
+        let side = if y < y0 + round || y >= y1 - round { round } else { 0 }
+        if side * 2 >= x1 - x0 {
+            c.rim(y, x0, x1, x0, y0, x1, y1, r, color)
+            continue
+        }
+        let (from, to) = (within(x0 + side, 0, c.w), within(x1 - side, 0, c.w))
+        if to > from { cover_row(mut c.px, row + from.to_u64(), row + to.to_u64(), color, a + (a >> 7)) }
+        if side > 0 {
+            c.rim(y, x0, x0 + side, x0, y0, x1, y1, r, color)
+            c.rim(y, x1 - side, x1, x0, y0, x1, y1, r, color)
+        }
+    }
+}
+
+/// The part of a box's row where every pixel has to be looked at.
+priv fn Canvas.rim(mut c: Canvas, y: i32, from: i32, to: i32, x0: i32, y0: i32, x1: i32, y1: i32, r: f32, color: u32) {
+    for x in within(from, 0, c.w)..within(to, 0, c.w) {
+        let cover = coverage(round_box(x, y, x0, y0, x1, y1, r))
+        if cover > 0 {
+            let i = (y * c.w + x).to_u64()
+            c.px[i] = over(c.px[i], color, cover)
+        }
+    }
+}
+
+/// A filled box that fades from one colour to another on the way down.
+pub fn Canvas.shaded(mut c: Canvas, x0: i32, y0: i32, x1: i32, y1: i32, r: f32, top: u32, below: u32) {
+    for y in within(y0, c.top, c.bottom)..within(y1, c.top, c.bottom) {
+        let row = (y * c.w).to_u64()
+        let color = 0xff000000 | mixed(top, below, ((y - y0) * 255 / (y1 - y0)).to_u32())
+        for x in within(x0, 0, c.w)..within(x1, 0, c.w) {
+            let cover = coverage(round_box(x, y, x0, y0, x1, y1, r))
+            if cover > 0 {
+                let i = row + x.to_u64()
+                c.px[i] = over(c.px[i], color, cover)
+            }
+        }
+    }
+}
+
+/// What the panel is made of.
+pub struct Ground {
+    /// The colours at the top and at the bottom, how solid they are (255: nothing shows through),
+    /// and how much single pixels differ, as in acrylic.
+    pub top: u32
+    pub below: u32
+    pub solid: u32 = 255
+    pub grain: u32 = 0
+    /// A small, soft copy of the wallpaper that tints the colours, or empty.
+    pub paper: Canvas = Canvas {}
+}
+
+priv fn mixed(a: u32, b: u32, part: u32) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] {
+        out |= ((((a >> shift) & 255) * (255 - part) + ((b >> shift) & 255) * part + 127) / 255) << shift
+    }
+    out
+}
+
+/// The colour of a picture at a place between its pixels; `x` and `y` go from 0 to 1.
+priv fn Canvas.sample(c: Canvas, x: f32, y: f32) -> u32 {
+    let (fx, fy) = (x * (c.w - 1).to_f32(), y * (c.h - 1).to_f32())
+    let (ix, iy) = (within(fx.to_i32(), 0, c.w - 2), within(fy.to_i32(), 0, c.h - 2))
+    let (px, py) = (((fx - ix.to_f32()) * 255.0).to_u32(), ((fy - iy.to_f32()) * 255.0).to_u32())
+    let at = (iy * c.w + ix).to_u64()
+    let under = at + c.w.to_u64()
+    mixed(mixed(c.px[at], c.px[at + 1], px), mixed(c.px[under], c.px[under + 1], px), py)
+}
+
+/// Lay the panel's ground into the box. Whatever was there, such as its own shadow, goes.
+pub fn Canvas.ground(mut c: Canvas, x0: i32, y0: i32, x1: i32, y1: i32, r: f32, g: Ground) {
+    let noise: u32 = 0x9e3779b9
+    let paper = g.paper.w > 1 && g.paper.h > 1
+    for y in y0..y1 {
+        let down = (y - y0) * 255 / (y1 - y0)
+        let row = mixed(g.top, g.below, down.to_u32())
+        for x in x0..x1 {
+            let cover = coverage(round_box(x, y, x0, y0, x1, y1, r))
+            if cover == 0 {
+                continue
+            }
+            let color = row
+            if paper {
+                // The panel covers about the middle half of the screen.
+                let (u, v) = ((x - x0).to_f32() / (x1 - x0).to_f32(), (y - y0).to_f32() / (y1 - y0).to_f32())
+                color = mixed(color, g.paper.sample(0.25 + u * 0.5, 0.25 + v * 0.5), 46)
+            }
+            if g.grain > 0 {
+                noise = noise ^ (noise << 13)
+                noise = noise ^ (noise >> 17)
+                noise = noise ^ (noise << 5)
+                color = mixed(color, if noise & 256 == 0 { 0 } else { 0xffffff }, noise % g.grain)
+            }
+            let i = (y * c.w + x).to_u64()
+            let under = c.px[i]
+            let keep = 255 - cover
+            let left = ((under >> 24) * keep / 255) << 24
+            c.px[i] = over(left, color | (g.solid << 24), cover)
+        }
+    }
+}
+
+/// A line `t` pixels wide just inside the box.
+pub fn Canvas.outline(mut c: Canvas, x0: i32, y0: i32, x1: i32, y1: i32, r: f32, t: f32, color: u32) {
+    let near = (if r > t { r } else { t }).to_i32() + 2
+    let thick = t.to_i32() + 2
+    for y in within(y0, c.top, c.bottom)..within(y1, c.top, c.bottom) {
+        // Away from the corners the line is only at the sides, or all along the top and bottom.
+        let along = y < y0 + thick || y >= y1 - thick || near * 2 >= x1 - x0
+        for (from, to) in if along { [(x0, x1), (x1, x1)] } else { [(x0, x0 + near), (x1 - near, x1)] } {
+            for x in within(from, 0, c.w)..within(to, 0, c.w) {
+                let d = round_box(x, y, x0, y0, x1, y1, r)
+                if d > 0.0 - t - 0.5 {
+                    let cover = coverage(d) - coverage(d + t)
+                    let i = (y * c.w + x).to_u64()
+                    c.px[i] = over(c.px[i], color, cover)
+                }
+            }
+        }
+    }
+}
+
+/// A soft shadow around the box, fading out over `blur` pixels.
+pub fn Canvas.shadow(mut c: Canvas, x0: i32, y0: i32, x1: i32, y1: i32, r: f32, blur: f32, strength: f32) {
+    for y in 0..c.h {
+        let row = (y * c.w).to_u64()
+        for x in 0..c.w {
+            let left = 1.0 - round_box(x, y, x0, y0, x1, y1, r) / blur
+            if left > 0.0 {
+                let near = if left > 1.0 { 1.0 } else { left }
+                c.px[row + x.to_u64()] = (near * near * strength * 255.0).to_u32() << 24
+            }
+        }
+    }
+}
+
+/// Lay `color` over the pixels a glyph covers.
+pub fn Canvas.stamp(mut c: Canvas, x0: i32, y0: i32, w: u64, h: u64, cover: Vec<u8>, color: u32) {
+    for row in 0..h {
+        let y = y0 + row.to_i32()
+        if y < c.top || y >= c.bottom {
+            continue
+        }
+        for col in 0..w {
+            let x = x0 + col.to_i32()
+            let part = cover[row * w + col].to_u32()
+            if part > 0 && x >= 0 && x < c.w {
+                let i = (y * c.w + x).to_u64()
+                c.px[i] = over(c.px[i], color, part)
+            }
+        }
+    }
+}
+
+/// Lay a picture of straight ARGB pixels at a place.
+pub fn Canvas.picture(mut c: Canvas, x0: i32, y0: i32, p: Canvas) {
+    for row in 0..p.h {
+        let y = y0 + row
+        if y < c.top || y >= c.bottom {
+            continue
+        }
+        for col in 0..p.w {
+            let x = x0 + col
+            if x >= 0 && x < c.w {
+                let color = p.px[(row * p.w + col).to_u64()]
+                if color >> 24 == 0 {
+                    continue
+                }
+                let i = (y * c.w + x).to_u64()
+                c.px[i] = if color >> 24 == 255 { color } else { over(c.px[i], color, 255) }
+            }
+        }
+    }
+}
+
+/// Lay a picture clipped strictly to a rounded panel rectangle (`rx0..rx1`, `ry0..ry1`, radius `r`).
+pub fn Canvas.picture_clipped(mut c: Canvas, x0: i32, y0: i32, p: Canvas, rx0: i32, ry0: i32, rx1: i32, ry1: i32, r: f32) {
+    let bx0 = if rx0 < 0 { 0 } else { rx0 }
+    let bx1 = if rx1 > c.w { c.w } else { rx1 }
+    let by0 = if ry0 < c.top { c.top } else { ry0 }
+    let by1 = if ry1 > c.bottom { c.bottom } else { ry1 }
+    for row in 0..p.h {
+        let y = y0 + row
+        if y < by0 || y >= by1 {
+            continue
+        }
+        for col in 0..p.w {
+            let x = x0 + col
+            if x < bx0 || x >= bx1 {
+                continue
+            }
+            let color = p.px[(row * p.w + col).to_u64()]
+            if color >> 24 == 0 {
+                continue
+            }
+            let mask = coverage(round_box(x, y, rx0, ry0, rx1, ry1, r))
+            if mask == 0 {
+                continue
+            }
+            let i = (y * c.w + x).to_u64()
+            c.px[i] = if color >> 24 == 255 && mask == 255 { color } else { over(c.px[i], color, mask) }
+        }
+    }
+}
+
+/// A box in real pixels, up to but not including the right and bottom.
+@derive(Copy)
+pub struct Region { pub x0: i32 = 0, pub y0: i32 = 0, pub x1: i32 = 0, pub y1: i32 = 0 }
+
+/// How much of a turn the old page takes to leave.
+priv const LEAVING: f32 = 0.3
+
+/// Go from the picture before to this one, both of the same size; `done` is 0 to 1. In the region
+/// the old content leaves for the bare `ground` before the new one comes, so that two texts never
+/// lie on each other. It moves `way` pixels to the left on its way. The rest is just mixed.
+pub fn Canvas.turn(mut c: Canvas, before: Canvas, ground: Canvas, done: f32, way: f32, r: Region) {
+    let wide = c.w.to_u64()
+    let part = (done * 256.0).to_u32()
+    let leaving = done < LEAVING
+    let there = if leaving { 1.0 - done / LEAVING } else { (done - LEAVING) / (1.0 - LEAVING) }
+    let shift = (if leaving { way * (1.0 - there) } else { 0.0 - way * (1.0 - there) }).to_i32()
+    let (ours, moved): (Vec<u32>, Vec<u32>) = (Vec.filled(wide, 0u32), Vec.filled(wide, 0u32))
+    for y in 0..c.h {
+        let row = (y * c.w).to_u64()
+        if y < r.y0 || y >= r.y1 {
+            mix_in(mut c.px, row, before.px, wide, part)
+            continue
+        }
+        for x in 0..wide { ours[x] = c.px[row + x] }
+        for x in r.x0..r.x1 {
+            let from = within(x + shift, r.x0, r.x1 - 1).to_u64()
+            moved[x.to_u64()] = if leaving { before.px[row + from] } else { ours[from] }
+        }
+        let (left, right) = (r.x0.to_u64(), r.x1.to_u64())
+        mix_row(mut c.px, row, before.px, row, ours, 0, left, part)
+        mix_row(mut c.px, row + left, ground.px, row + left, moved, left, right - left, (there * 256.0).to_u32())
+        mix_row(mut c.px, row + right, before.px, row + right, ours, right, wide - right, part)
+    }
+}
+
+/// Lay `color` wherever a picture has something, as strongly as the picture does.
+pub fn Canvas.tint(mut c: Canvas, x0: i32, y0: i32, p: Canvas, color: u32) {
+    let cover: Vec<u8> = p.px.map(|v| (v >> 24).to_u8())
+    c.stamp(x0, y0, p.w.to_u64(), p.h.to_u64(), cover, color)
+}

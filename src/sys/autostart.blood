@@ -1,0 +1,82 @@
+/// Start The Octopus automatically at login on Linux, Windows, and macOS.
+namespace bloodcast.sys
+
+priv fn run_ok(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    c.stdout = .Null
+    c.stderr = .Null
+    try {
+        let _ = std.sys.Process.run(c)?
+        true
+    } catch { _ => false }
+}
+
+priv fn self_exe() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.os.target() is .Windows {
+        let dir = (std.sys.Env.var("LOCALAPPDATA") ?? "${home()}/AppData/Local").replace("/", "\\")
+        return "$dir\\Programs\\the-octopus\\the-octopus.exe"
+    }
+    let fallback = "${home()}/.local/bin/the-octopus"
+    if std.os.target() is .Linux {
+        return std.sys.Fs.read_link("/proc/self/exe") ?? fallback
+    }
+    fallback
+}
+
+/// Enable or disable automatic startup when signing in. Returns `true` on success.
+pub fn set_autostart(on: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let exe = self_exe()
+    if std.os.target() is .Windows {
+        if on {
+            return run_ok("reg.exe", ["add", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "/v", "TheOctopus", "/t", "REG_SZ", "/d", "\"$exe\"", "/f"])
+        }
+        let _ = run_ok("reg.exe", ["delete", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "/v", "TheOctopus", "/f"])
+        return true
+    }
+    if std.os.target() is .MacOs {
+        let dir = "${home()}/Library/LaunchAgents"
+        let plist = "$dir/org.theoctopus.launcher.plist"
+        if on {
+            let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>org.theoctopus.launcher</string>\n  <key>ProgramArguments</key><array><string>$exe</string></array>\n  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n</dict>\n</plist>\n"
+            let ok = try {
+                std.sys.Fs.make_dir_all(dir)?
+                std.sys.Fs.write_atomic(plist, std.bytes.of_str(body))?
+                true
+            } catch { _ => false }
+            if ok { let _ = run_ok("launchctl", ["load", "-w", plist.clone()]) }
+            return ok
+        }
+        let _ = run_ok("launchctl", ["unload", "-w", plist.clone()])
+        std.sys.Fs.remove(plist) ?? ()
+        return true
+    }
+    // Linux: prefer systemd user service, fall back to XDG autostart desktop file.
+    let service_dir = "${config_dir()}/systemd/user"
+    let service_file = "$service_dir/the-octopus.service"
+    let auto_dir = "${config_dir()}/autostart"
+    let auto_file = "$auto_dir/the-octopus.desktop"
+    if on {
+        let unit = "[Unit]\nDescription=The Octopus launcher and clipboard history\nAfter=graphical-session.target\nPartOf=graphical-session.target\n\n[Service]\nExecStart=$exe\nRestart=on-failure\nRestartSec=1\nKillMode=process\n\n[Install]\nWantedBy=graphical-session.target\n"
+        let wrote_unit = try {
+            std.sys.Fs.make_dir_all(service_dir)?
+            std.sys.Fs.write_atomic(service_file, std.bytes.of_str(unit))?
+            true
+        } catch { _ => false }
+        if wrote_unit && run_ok("systemctl", ["--user", "daemon-reload"]) && run_ok("systemctl", ["--user", "enable", "the-octopus.service"]) {
+            std.sys.Fs.remove(auto_file) ?? ()
+            return true
+        }
+        let desktop = "[Desktop Entry]\nType=Application\nName=The Octopus\nComment=Fast native desktop launcher\nExec=$exe\nIcon=the-octopus\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+        return try {
+            std.sys.Fs.make_dir_all(auto_dir)?
+            std.sys.Fs.write_atomic(auto_file, std.bytes.of_str(desktop))?
+            true
+        } catch { _ => false }
+    }
+    if std.sys.Fs.exists(service_file) ?? false {
+        let _ = run_ok("systemctl", ["--user", "disable", "the-octopus.service"])
+    }
+    std.sys.Fs.remove(auto_file) ?? ()
+    true
+}

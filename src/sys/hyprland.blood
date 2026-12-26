@@ -1,0 +1,158 @@
+/// Questions to Hyprland over its own socket, which takes well under a millisecond.
+namespace bloodcast.sys
+
+/// Hyprland's answer to a command such as "j/clients", or empty without Hyprland.
+pub fn hyprland(command: str) -> str needs { Sockets } {
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let id = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? ""
+    if id.is_empty() {
+        return ""
+    }
+    let .Some(raw) = connect("$dir/hypr/$id/.socket.sock") else { return "" }
+    let fd = std.os.from_raw(raw)
+    let got = std.bytes.Bytes.new()
+    let _ = std.sys.Net.send(fd, std.bytes.of_str(command)) ?? ()
+    while got.len() < 1 << 22 {
+        if (std.sys.Net.recv_upto(fd, mut got, 65536) ?? 0) == 0 {
+            break
+        }
+    }
+    std.sys.Net.close(move fd) ?? ()
+    (move got).into_str_lossy()
+}
+
+@derive(std.Json)
+pub struct HyprWindow {
+    pub address: str = ""
+    pub class: str = ""
+    pub title: str = ""
+    pub mapped: bool = true
+    pub hidden: bool = false
+    /// 0 is the window in use, 1 the one before it.
+    @std.Json(rename: "focusHistoryID") pub order: i64 = 0
+}
+
+/// "com.example.Files" is "Files".
+pub fn HyprWindow.app(w: HyprWindow) -> str {
+    let parts: Vec<str> = w.class.split(".")
+    let name = parts[parts.len() - 1].clone()
+    if name.is_empty() {
+        return name
+    }
+    let first = std.text.decode_char(name, 0).len
+    "${name[0..first].clone().upper()}${name[first..name.len()]}"
+}
+
+pub fn active_window() -> Option<HyprWindow> needs { Sockets } {
+    if std.os.target() is .Windows {
+        return bloodcast.win32.front_window()
+    }
+    if std.os.target() is .MacOs {
+        return bloodcast.mac.front_window()
+    }
+    let found = (try std.json.decode<HyprWindow>(hyprland("j/activewindow"))).ok()
+    match found {
+        .Some(w) if !w.address.is_empty() => .Some(w)
+        _ => .None
+    }
+}
+
+/// Every window, the last used first.
+pub fn windows() -> Vec<HyprWindow> needs { Sockets } {
+    if std.os.target() is .Windows {
+        return bloodcast.win32.all_windows()
+    }
+    if std.os.target() is .MacOs {
+        return bloodcast.mac.all_windows()
+    }
+    let all: Vec<HyprWindow> = (try std.json.decode<Vec<HyprWindow>>(hyprland("j/clients"))).ok() ?? []
+    let out: Vec<HyprWindow> = []
+    for w in all {
+        if w.mapped && !w.hidden && !w.title.is_empty() {
+            out.push(w.clone())
+        }
+    }
+    out.sort_by_key(|w| w.order)
+    out
+}
+
+/// The icon the system shows for a file: wide, high, and its pixels with transparency first.
+pub fn icon_of(path: str) -> (u64, u64, Vec<u8>) needs { Sockets } {
+    match std.os.target() {
+        .Windows => bloodcast.win32.icon_of(path)
+        .MacOs => bloodcast.mac.icon_of(path)
+        _ => (0, 0, [])
+    }
+}
+
+pub fn focus_window(address: str) needs { Sockets } {
+    if std.os.target() is .Windows {
+        bloodcast.win32.focus(address)
+        return
+    }
+    if std.os.target() is .MacOs {
+        bloodcast.mac.focus(address)
+        return
+    }
+    let _ = hyprland("dispatch hl.dsp.focus({ window = 'address:$address' })")
+}
+
+/// Ask a window to close, as its own cross button does.
+pub fn close_window(address: str) needs { Sockets } {
+    if std.os.target() is .Windows {
+        bloodcast.win32.close_window(address)
+        return
+    }
+    if std.os.target() is .MacOs {
+        bloodcast.mac.close_window(address)
+        return
+    }
+    let _ = hyprland("dispatch hl.dsp.window.close({ window = 'address:$address' })")
+}
+
+/// Let Hyprland blur what is behind the panel and press our hotkeys. A reload of its settings
+/// forgets both, so this is asked on every opening and does nothing where it is still known.
+/// Each hotkey is the keys, such as "Super Shift E", and the id of an item.
+pub fn dress_desktop(program: str, hotkeys: Vec<(str, str)>, moves: bool) needs { Sockets } {
+    let binds = ""
+    let known = ""
+    for (keys, id) in hotkeys {
+        // Whatever could end the quotes around it stays out.
+        if id.contains("'") || id.contains("\"") || id.contains("\\") || id.contains("$") || id.contains("`") || id.contains("\n") {
+            continue
+        }
+        let combination = keys.upper().replace(" ", " + ")
+        binds = "$binds hl.bind('$combination', hl.dsp.exec_cmd('$program run \"$id\"'), { description = 'The Octopus' }),"
+        known = "$known$keys=$id;"
+    }
+    // The panel grows a little as it comes; the desktop's own fade goes with it.
+    let way = if moves { "animation = 'popin 96%', no_anim = false" } else { "no_anim = true" }
+    let _ = hyprland("eval if _G.octopus_moves ~= $moves then _G.octopus_moves = $moves; hl.layer_rule({ match = { namespace = '^the-octopus$' }, $way }) end; if not _G.octopus_blur then _G.octopus_blur = true; hl.layer_rule({ match = { namespace = '^the-octopus$' }, blur = true, ignore_alpha = 0.5 }) end; if (_G.octopus_keys or '') ~= '$known' then for _, b in ipairs(_G.octopus_binds or {}) do b:set_enabled(false) end; _G.octopus_binds = {$binds }; _G.octopus_keys = '$known' end")
+}
+
+/// The same blur for the notes window. Its keys are bound like any other program's.
+pub fn dress_notes() needs { Sockets } {
+    let _ = hyprland("eval if not _G.octopus_notes then _G.octopus_notes = true; hl.layer_rule({ match = { namespace = '^the-octopus-notes$' }, blur = true, ignore_alpha = 0.5, animation = 'popin 96%' }) end")
+}
+
+/// Whether Hyprland is the running compositor.
+pub fn is_hyprland() -> bool needs { std.sys.Env } { !(std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? "").is_empty() }
+
+/// Whether the desktop can blur what is behind a window.
+pub fn blurs() -> bool needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .MacOs || is_hyprland() {
+        return true
+    }
+    let forced = std.sys.Env.var("BLOODCAST_BLUR") ?? ""
+    if forced == "1" || forced == "true" {
+        return true
+    }
+    if (std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "").upper().contains("GNOME") {
+        let user_ext = "${data_dir()}/gnome-shell/extensions/blur-my-shell@aunetx"
+        let sys_ext = "/usr/share/gnome-shell/extensions/blur-my-shell@aunetx"
+        if (std.sys.Fs.exists(user_ext) ?? false) || (std.sys.Fs.exists(sys_ext) ?? false) {
+            return true
+        }
+    }
+    false
+}

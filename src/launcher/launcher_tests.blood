@@ -1,0 +1,205 @@
+namespace bloodcast.launcher
+
+priv const BACKSPACE: u32 = 0xff08
+
+priv fn with(titles: Vec<str>) -> Launcher {
+    let items: Vec<bloodcast.sources.Item> = []
+    for t in titles {
+        items.push(bloodcast.sources.Item { id: t.clone(), title: t.clone(), kind: "Command", section: "Commands", verb: "Run" })
+    }
+    let weights: Vec<u64> = Vec.filled(items.len(), 0u64)
+    let l = Launcher {}
+    l.settings.octopus_screen = false
+    l.open(move items, move weights, [])
+    l
+}
+
+test "octopus home screen shows configurable quick buttons when empty and hides them when typing" {
+    let l = Launcher {}
+    l.settings.octopus_buttons = 0
+    let items: Vec<bloodcast.sources.Item> = [
+        bloodcast.sources.Item { id: "settings", title: "Settings", kind: "Command", section: "Commands", verb: "Open" },
+        bloodcast.sources.Item { id: "clipboard", title: "Clipboard History", kind: "Command", section: "Commands", verb: "Open" },
+        bloodcast.sources.Item { id: "everything", title: "Everything Search", kind: "Command", section: "Commands", verb: "Open" }
+    ]
+    l.open(items.clone(), [10u64, 50u64, 30u64], [])
+    assert l.view.hero_empty && l.view.rows.is_empty()
+    l.settings.octopus_buttons = 2
+    l.search()
+    assert l.view.hero_empty && l.view.rows.len() == 2
+    assert l.view.rows[0].title == "Clipboard History"
+    assert l.view.rows[1].title == "Everything Search"
+    let _ = l.key(0, 0, "set")
+    assert !l.view.hero_empty && l.view.rows.len() == 1 && l.view.rows[0].title == "Settings"
+    assert l.key(ESCAPE, 0, "") == .Redraw
+    assert l.view.hero_empty && l.view.rows.len() == 2
+}
+
+test "deleting removes whole letters, not bytes" {
+    let l = with(["Café"])
+    let _ = l.key(0, 0, "caf")
+    let _ = l.key(0, 0, "é")
+    let _ = l.key(0, 0, "x")
+    let _ = l.key(LEFT, 0, "")
+    let _ = l.key(BACKSPACE, 0, "")
+    assert l.view.field.text == "cafx"
+    assert l.view.field.caret == 3
+}
+
+test "ctrl and backspace deletes one word and the spaces after it" {
+    let l = with(["A"])
+    let _ = l.key(0, 0, "one two  ")
+    let _ = l.key(BACKSPACE, bloodcast.wayland.CTRL, "")
+    assert l.view.field.text == "one "
+}
+
+test "escape clears the search before it closes" {
+    let l = with(["A"])
+    let _ = l.key(0, 0, "zzz")
+    assert l.key(ESCAPE, 0, "") == .Redraw
+    assert l.view.field.text.is_empty() && l.view.rows.len() == 1
+    assert l.key(ESCAPE, 0, "") == .Hide
+}
+
+test "enter does nothing when nothing matches" {
+    let l = with(["A"])
+    let _ = l.key(0, 0, "zzz")
+    assert l.enter(0) == .None
+    assert l.key(DOWN, 0, "") == .None
+}
+
+test "the selection stops at the ends and stays in sight" {
+    let l = with(["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "b0", "b1"])
+    assert l.key(UP, 0, "") == .None
+    for _ in 0..5 {
+        let _ = l.key(PAGE_DOWN, 0, "")
+    }
+    assert l.view.selected == 11 && l.view.scroll == l.view.scroll_most()
+    assert l.view.scroll > 0
+}
+
+test "shortcuts with ctrl or super type nothing" {
+    let l = with(["A"])
+    assert l.key('j', bloodcast.wayland.CTRL, "k") == .None
+    assert l.key('k', bloodcast.wayland.SUPER, "k") == .None
+    assert l.view.field.text.is_empty()
+}
+
+test "a clearly better match beats habit, and habit decides between equals" {
+    let l = with(["Files", "Profile Editor", "Final Cut"])
+    l.weights = [0, 900000, 0]
+    let _ = l.key(0, 0, "fil")
+    assert l.view.rows[0].title == "Files"
+    l.weights = [0, 0, 900000]
+    let _ = l.key(BACKSPACE, 0, "")
+    assert l.view.rows[0].title == "Final Cut"
+}
+
+test "initials and gaps find names, letters out of order do not" {
+    assert fit("visual studio code", "vsc") > fit("visual studio code", "vstdio")
+    assert fit("visual studio code", "vstdio") > 0
+    assert fit("visual studio code", "cvs") == 0
+}
+
+test "with no match the search is offered elsewhere, never otherwise" {
+    let items: Vec<bloodcast.sources.Item> = [
+        bloodcast.sources.Item { id: "a", title: "Files", kind: "App", section: "Apps", verb: "Open" },
+        bloodcast.sources.Item { id: "fallback:web", title: "Search the Web", kind: "Fallback", section: "", verb: "Search" }
+    ]
+    let l = Launcher {}
+    l.settings.octopus_screen = false
+    l.open(move items, [0, 0], [])
+    assert l.view.rows.len() == 1
+    let _ = l.key(0, 0, "web")
+    assert l.view.rows[0].heading == "Use \"web\" with..."
+    assert l.enter(0) == .Do { action: "run", id: "fallback:web" }
+}
+
+test "a shortcut works with the actions panel closed and open, and closes it" {
+    let l = with(["A", "B"])
+    let _ = l.key(DOWN, 0, "")
+    let want: Act = .Do { action: "favorite", id: "B" }
+    assert l.key('F', bloodcast.wayland.CTRL | bloodcast.wayland.SHIFT, "") == want
+    let _ = l.key('k', bloodcast.wayland.CTRL, "")
+    assert l.view.menu.is_some()
+    assert l.key('F', bloodcast.wayland.CTRL | bloodcast.wayland.SHIFT, "") == want
+    assert l.view.menu.is_none()
+}
+
+test "typing in the actions panel filters it and leaves the search alone" {
+    let l = with(["A"])
+    let _ = l.key('k', bloodcast.wayland.CTRL, "")
+    let _ = l.key(0, 0, "copy")
+    assert l.view.field.text.is_empty()
+    assert l.key(RETURN, 0, "") == .Do { action: "copy-name", id: "A" }
+}
+
+test "escape closes the actions panel before it touches the search" {
+    let l = with(["A"])
+    let _ = l.key(0, 0, "a")
+    let _ = l.key('k', bloodcast.wayland.CTRL, "")
+    assert l.key(ESCAPE, 0, "") == .Redraw
+    assert l.view.menu.is_none() && l.view.field.text == "a"
+}
+
+test "the selection stays on its item when favourites reorder the list" {
+    let l = with(["A", "B", "C"])
+    let _ = l.key(PAGE_DOWN, 0, "")
+    l.refresh([0, 0, 0], ["C"])
+    assert l.view.rows[l.view.selected].title == "C"
+    assert l.view.rows[0].heading == "Favorites"
+    assert l.view.rows.len() == 3
+}
+
+test "the page of processes opens on the tab it was left on" {
+    let l = with(["A"])
+    l.show_programs()
+    assert l.key(0xff09, 0, "") == .SaveSettings
+    l.clear()
+    l.show_programs()
+    assert l.view.tab == 1
+}
+
+test "slips of the finger still find it, but never push aside what fits" {
+    let l = with(["Google Chrome", "Spotify", "Core Settings", "Visual Studio Code"])
+    for (typed, title) in [("chorme", "Google Chrome"), ("spotfiy", "Spotify"), ("spottify", "Spotify"), ("vizual", "Visual Studio Code"), ("stduio code", "Visual Studio Code")] {
+        l.view.field.set(typed)
+        l.search()
+        assert l.view.rows[0].title == title
+    }
+    l.view.field.set("code")
+    l.search()
+    assert l.view.rows.len() == 1
+    // Three letters fit nearly everything with one slip.
+    assert near("chrome", "cgr") == 0
+}
+
+test "words fit in any order and accents do not matter" {
+    assert fit("visual studio code", "code visual") >= CLEAR
+    assert fit("visual studio code", "code visuals") < CLEAR
+    assert fit("café münchen", "cafe munchen") == 1000
+    assert fit("cafe", "café") == 1000
+}
+
+test "what was chosen for some letters comes first for them, and only for them" {
+    let l = with(["Files", "Profile Editor"])
+    assert l.picks.learn("fil", "Profile Editor")
+    l.view.field.set("fil")
+    l.search()
+    assert l.view.rows[0].title == "Profile Editor"
+    l.view.field.set("file")
+    l.search()
+    assert l.view.rows[0].title == "Files"
+    assert !l.picks.learn("anything", "fallback:web")
+}
+
+test "up from the first row brings back searches, the newest first" {
+    let l = with(["Files", "Mail"])
+    let _ = l.picks.learn("mai", "Mail")
+    let _ = l.picks.learn("fil", "Files")
+    for typed in ["fil", "mai"] {
+        assert l.key(UP, 0, "") == .Redraw
+        assert l.view.field.text == typed
+    }
+    assert l.key(UP, 0, "") == .None
+}

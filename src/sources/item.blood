@@ -1,0 +1,109 @@
+/// Everything the main search can show comes from a source: a file here with one function that
+/// returns items. `all` lists them; add a line there for a new one.
+namespace bloodcast.sources
+
+pub struct Item {
+    /// Stays the same between runs, because use is counted by it.
+    pub id: str
+    pub title: str
+    pub subtitle: str = ""
+    /// What it is, shown at the right.
+    pub kind: str
+    /// The section it belongs to while nothing is typed.
+    pub section: str
+    /// What Enter does, as the footer says it.
+    pub verb: str
+    /// A name from the icon theme or a path.
+    pub icon: str = ""
+    /// The file or folder it stands for, if any.
+    pub path: str = ""
+    /// More words that find it.
+    pub words: str = ""
+    /// The program and its arguments, or empty for something Bloodcast does itself.
+    pub run: Vec<str> = []
+    /// Asked before it runs, or empty.
+    pub ask: str = ""
+    /// Only on the page for its section, not in the main search.
+    pub page_only: bool = false
+    /// Only once something is typed.
+    pub quiet: bool = false
+    /// The key of the running program behind it, or empty.
+    pub program: str = ""
+    /// The key of its tray menu, or empty.
+    pub tray: str = ""
+    /// The class its windows have.
+    pub class: str = ""
+    /// The windows it has open.
+    pub open: Vec<str> = []
+}
+
+pub const NOTES: str = "Notes"
+pub const QUICKLINKS: str = "Quicklinks"
+pub const CALCULATOR: str = "calculator"
+
+pub bundle Disk = { std.sys.Fs, std.sys.Env }
+
+/// `programs` replaces those of the system commands, `web` is the link of a search engine.
+pub fn all(programs: Map<str, str>, web: str) -> Vec<Item> needs { Disk } {
+    let items: Vec<Item> = []
+    for i in commands() { items.push(i.clone()) }
+    for i in bloodcast.arrange.items() { items.push(i.clone()) }
+    for i in system(programs) { items.push(i.clone()) }
+    for i in apps() { items.push(i.clone()) }
+    for i in projects() { items.push(i.clone()) }
+    for i in fallbacks(web) { items.push(i.clone()) }
+    items
+}
+
+/// What Bloodcast itself can do.
+priv fn commands() -> Vec<Item> {
+    let list: Vec<Item> = [
+        Item { id: "clipboard", title: "Clipboard History", subtitle: "Clipboard", kind: "Command", section: "Commands", verb: "Open Command", icon: "glyph:paste" },
+        Item { id: "projects", title: "Search Recent Projects", subtitle: "VS Code", kind: "Command", section: "Commands", verb: "Open Command", icon: "glyph:folder" },
+        Item { id: "processes", title: "Killer", subtitle: "Processes", kind: "Command", section: "Commands", verb: "Open Command", icon: "glyph:pulse", words: "kill process processes task manager port cpu memory" },
+        Item { id: "ports", title: "Open Ports", subtitle: "Developer", kind: "Command", section: "Commands", verb: "Open Command", icon: "glyph:plug", words: "dev server localhost listening kill port" },
+        Item { id: "tray", title: "Tray Menus", subtitle: "System", kind: "Command", section: "Commands", verb: "Open Command", icon: "glyph:menu" },
+        Item { id: "emoji", title: "Search Emoji and Symbols", subtitle: "The Octopus", kind: "Command", section: "Commands", verb: "Open Command", icon: "glyph:smile", words: "smiley arrows signs picker" },
+        Item { id: "files", title: "Search Files", subtitle: "Files", kind: "Command", section: "Commands", verb: "Open Command", icon: "glyph:search", words: "find documents folders downloads" },
+        Item { id: "everything", title: "Everything Search", subtitle: "Files", kind: "Command", section: "Commands", verb: "Open Command", icon: "glyph:search", words: "all everything search find files folders hidden code system root disk" },
+        Item { id: "quicklinks", title: "Search Quicklinks", subtitle: "Quicklinks", kind: "Command", section: "Commands", verb: "Open Command", icon: "glyph:link" },
+        Item { id: "quicklink-new", title: "Create Quicklink", subtitle: "Quicklinks", kind: "Command", section: "Commands", verb: "Open Command", icon: "glyph:plus:link" },
+        Item { id: "windows", title: "Switch Windows", subtitle: "Navigation", kind: "Command", section: "Commands", verb: "Open Command", icon: "glyph:window" },
+        Item { id: "layouts", title: bloodcast.arrange.SECTION, subtitle: "Navigation", kind: "Command", section: "Commands", verb: "Open Command", icon: "glyph:part-0-0-60-120:window", words: "window management tile snap halves thirds quarters resize" },
+        Item { id: "snippets", title: "Search Snippets", subtitle: "Snippets", kind: "Command", section: "Commands", verb: "Open Command", icon: "glyph:snippet" },
+        Item { id: "snippet-new", title: "Create Snippet", subtitle: "Snippets", kind: "Command", section: "Commands", verb: "Open Command", icon: "glyph:plus:snippet" },
+        Item { id: "snippets-import", title: "Import Snippets", subtitle: "Snippets", kind: "Command", section: "Commands", verb: "Open Command", icon: "glyph:import" },
+        Item { id: "snippets-export", title: "Export Snippets", subtitle: "Snippets", kind: "Command", section: "Commands", verb: "Export", icon: "glyph:export" },
+        Item { id: "notes", title: "Notes", subtitle: "Notes", kind: "Command", section: "Commands", verb: "Open Notes", icon: "glyph:pencil:smile", words: "floating markdown" },
+        Item { id: "note-new", title: "Create Note", subtitle: "Notes", kind: "Command", section: "Commands", verb: "Create Note", icon: "glyph:plus:smile" },
+        Item { id: "note-daily", title: "Create Daily Note", subtitle: "Notes", kind: "Command", section: "Commands", verb: "Open Note", icon: "glyph:pencil:smile", words: "today journal diary" },
+        Item { id: "notes-search", title: "Search Notes", subtitle: "Notes", kind: "Command", section: "Commands", verb: "Open Command", icon: "glyph:search:smile" },
+        Item { id: "omarchy", title: "Omarchy Menu", subtitle: "Omarchy", kind: "Command", section: "Commands", verb: "Open Command", icon: "glyph:menu:drop", words: "setup install remove update learn appearance system" },
+        Item { id: "themes", title: "Switch Theme", subtitle: "The Octopus", kind: "Command", section: "Commands", verb: "Open Command", icon: "glyph:drop", words: "colors appearance dark light glass mica acrylic" },
+        Item { id: "settings", title: "Settings", subtitle: "The Octopus", kind: "Command", section: "Commands", verb: "Open Command", icon: "glyph:gear" },
+        Item { id: "quit", title: "Quit The Octopus", kind: "Command", section: "Commands", verb: "Quit", icon: "glyph:power", words: "exit octopus" },
+        // Found only as the answer to a sum, which then fills it in.
+        Item { id: CALCULATOR, title: "", kind: "", section: "", verb: "Copy Answer", page_only: true }
+    ]
+    // Only Linux lets us read the menus of other programs.
+    list.retain(|i| i.id != "tray" || std.os.target() is .Linux)
+    list
+}
+
+/// Offered when nothing matches. `{query}` in `run` becomes what was typed.
+priv fn fallbacks(web: str) -> Vec<Item> {
+    [Item {
+        id: "fallback:web"
+        title: "Search the Web"
+        kind: "Fallback"
+        section: ""
+        verb: "Search the Web"
+        icon: "glyph:globe"
+        run: ["xdg-open", web.clone()]
+    }, fallback("everything", "Everything Search", "glyph:search"), fallback("files", "Search Files", "glyph:search"), fallback("clipboard", "Clipboard History", "glyph:paste"), fallback("emoji", "Search Emoji and Symbols", "glyph:smile")]
+}
+
+/// One of our own pages, opened with what was typed.
+priv fn fallback(page: str, title: str, icon: str) -> Item {
+    Item { id: "fallback:$page", title: title.clone(), kind: "Fallback", section: "", verb: title.clone(), icon: icon.clone() }
+}

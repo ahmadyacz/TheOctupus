@@ -1,0 +1,439 @@
+/// The octopus tentacle of the empty screen. Ten skeletal joints trace its curve from the anchored
+/// base on the right edge to the tip. Pixels are deformed with smooth C-infinity inverse Linear
+/// Blend Skinning (LBS) across the bones so the obsidian surface and glowing suckers stay smooth
+/// with zero creases or turbulent ripples. The tentacle unfurls from the right, breathes gently
+/// while idle, aims its tip toward the currently selected quick-access button, and recoils back
+/// into the right edge when typing starts.
+namespace bloodcast.draw
+
+/// Rest joints from base (right edge) to tip, in normalized picture coordinates.
+priv const SPINE_X: [f32; 10] = [1.00, 0.90, 0.78, 0.65, 0.52, 0.40, 0.32, 0.22, 0.11, 0.01]
+priv const SPINE_Y: [f32; 10] = [0.53, 0.44, 0.41, 0.52, 0.61, 0.48, 0.22, 0.09, 0.14, 0.06]
+priv const JOINTS: u64 = 10
+priv const BONES: u64 = 9
+
+/// How much later than the base the tip unfurls, as a fraction of reach.
+priv const LAG: f32 = 0.42
+/// Gentle curl when tucked away (radians per joint, weighted toward the tip).
+priv const CURL: f32 = 0.30
+/// How far right of rest the base starts while tucked away (fraction of width).
+priv const HIDE: f32 = 0.62
+/// All idle sway waves repeat cleanly every 24 seconds.
+pub const SWAY_PERIOD: f32 = 24.0
+/// Deformation grid spacing in real pixels (small enough to stay completely smooth).
+priv const CELL: i32 = 8
+
+pub struct Tentacle {
+    /// Premultiplied RGBA image cached for `made` scale.
+    priv pic: Canvas = Canvas {}
+    priv made: f32 = 0.0
+    /// Rest joint positions and bone angles.
+    priv rx: Vec<f32> = []
+    priv ry: Vec<f32> = []
+    priv ra: Vec<f32> = []
+    /// Live animated joint positions and bone angles.
+    priv lx: Vec<f32> = []
+    priv ly: Vec<f32> = []
+    priv la: Vec<f32> = []
+    /// Reusable per-bone inverse rigid transform constants (cos, sin of `-dtheta`).
+    priv bcos: Vec<f32> = []
+    priv bsin: Vec<f32> = []
+    /// Reusable grid of inverse-mapped source coordinates `(sx, sy)` and influence mask.
+    priv gx: Vec<f32> = []
+    priv gy: Vec<f32> = []
+    priv gok: Vec<u8> = []
+}
+
+priv fn unit(v: f32) -> f32 { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }
+
+priv fn clampf(v: f32, lo: f32, hi: f32) -> f32 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+priv fn ease(v: f32) -> f32 {
+    let t = unit(v)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Normalize an angle difference into `[-pi, pi]`.
+priv fn wrap_angle(a: f32) -> f32 {
+    let pi: f32 = 3.14159265
+    let two: f32 = 6.28318530
+    let v = a
+    while v > pi { v -= two }
+    while v < 0.0 - pi { v += two }
+    v
+}
+
+/// Smooth, long-wavelength underwater breathing sway for bone `i` (0 = base, 8 = tip).
+/// Low spatial frequency so adjacent bones always curve smoothly together with zero kinks.
+priv fn sway(s: f32, time: f32) -> f32 {
+    let beat = 6.28318530 / SWAY_PERIOD
+    // Slow travelling wave from base to tip + gentle tip drift.
+    let primary = 0.038 * s * std.f32.sin(4.0 * beat * time - 1.35 * s)
+    let secondary = 0.022 * s * s * std.f32.sin(6.0 * beat * time - 1.9 * s + 1.1)
+    let tip_breath = 0.045 * s * s * s * std.f32.sin(3.0 * beat * time + 2.2)
+    primary + secondary + tip_breath
+}
+
+priv fn fk_build(bx: f32, by: f32, rdx: Vec<f32>, rdy: Vec<f32>, angles: Vec<f32>, mut ox: Vec<f32>, mut oy: Vec<f32>) {
+    ox.truncate(0)
+    oy.truncate(0)
+    let (x, y) = (bx, by)
+    ox.push(x)
+    oy.push(y)
+    let acc: f32 = 0.0
+    for i in 0..BONES {
+        acc += angles[i]
+        let (c, si) = (std.f32.cos(acc), std.f32.sin(acc))
+        x += rdx[i] * c - rdy[i] * si
+        y += rdx[i] * si + rdy[i] * c
+        ox.push(x)
+        oy.push(y)
+    }
+}
+
+/// Compute joint positions `(xs, ys)` for `reach` (0 tucked, 1 out), `time` seconds of idle sway,
+/// `idle` weight (0..1), and optional target `(aim_x, aim_y)` in picture-local pixels (`has_aim`).
+pub fn pose(w: f32, h: f32, reach: f32, time: f32, idle: f32, has_aim: bool, aim_x: f32, aim_y: f32, mut xs: Vec<f32>, mut ys: Vec<f32>) {
+    xs.truncate(0)
+    ys.truncate(0)
+
+    // Base emerges first and retracts last.
+    let slide = 1.0 - ease(reach / (1.0 - LAG))
+    let bx = SPINE_X[0] * w + slide * HIDE * w
+    let by = SPINE_Y[0] * h + slide * 0.04 * h
+
+    // Precompute rest bone vectors.
+    let rdx: Vec<f32> = []
+    let rdy: Vec<f32> = []
+    for i in 0..BONES {
+        rdx.push((SPINE_X[i + 1] - SPINE_X[i]) * w)
+        rdy.push((SPINE_Y[i + 1] - SPINE_Y[i]) * h)
+    }
+
+    // Per-bone local bend angle (relative to rest).
+    let bends: Vec<f32> = []
+    let calm = unit(reach) * unit(idle)
+    for i in 0..BONES {
+        let s = i.to_f32() / (BONES - 1).to_f32()
+        let local = (reach - LAG * s) / (1.0 - LAG)
+        let open = if local < 1.0 { ease(local) } else if local > 1.08 { 1.08 } else { local }
+        // Natural unfurl/recoil curl + smooth idle breathing sway.
+        let b = CURL * (0.25 + 0.75 * s) * (1.0 - open)
+        b += calm * sway(s, time)
+        bends.push(b)
+    }
+
+    fk_build(bx, by, rdx, rdy, bends, mut xs, mut ys)
+
+    // Smooth damped IK aiming: bend joints 1..8 gently so the tip points toward `(aim_x, aim_y)`.
+    // Only blends in as the tentacle emerges (`aim_w` follows `reach`), keeping the base rooted.
+    let aim_w = ease((reach - 0.15) / 0.85)
+    if has_aim && aim_w > 0.01 {
+        let tx = aim_x
+        let ty = aim_y
+        // Distribute rotation across joints 1..8 with smooth flexibility weights (stiffer near base, supple toward tip).
+        for _ in 0..5 {
+            for rev in 0..8u64 {
+                let j = 8 - rev
+                let (jx, jy) = (xs[j], ys[j])
+                let (tipx, tipy) = (xs[JOINTS - 1], ys[JOINTS - 1])
+                let (vx, vy) = (tipx - jx, tipy - jy)
+                let (ux, uy) = (tx - jx, ty - jy)
+                let lv = std.f32.sqrt(vx * vx + vy * vy)
+                let lu = std.f32.sqrt(ux * ux + uy * uy)
+                if lv < 4.0 || lu < 4.0 {
+                    continue
+                }
+                let cross = (vx * uy - vy * ux) / (lv * lu)
+                let dot = clampf((vx * ux + vy * uy) / (lv * lu), -1.0, 1.0)
+                let delta = std.f32.atan2(cross, dot)
+                let s = j.to_f32() / (BONES - 1).to_f32()
+                let gain: f32 = (0.12 + 0.16 * s) * aim_w
+                let step = clampf(delta * gain, -0.09, 0.09)
+                let limit: f32 = 0.16 + 0.14 * s
+                bends[j] = clampf(bends[j] + step, 0.0 - limit, limit)
+                fk_build(bx, by, rdx, rdy, bends, mut xs, mut ys)
+            }
+        }
+        // Final gentle tip-angle alignment (joint 8) so the very tip points straight toward the selected button.
+        let (jx, jy) = (xs[8], ys[8])
+        let (tipx, tipy) = (xs[9], ys[9])
+        let (vx, vy) = (tipx - jx, tipy - jy)
+        let (ux, uy) = (tx - jx, ty - jy)
+        let lv = std.f32.sqrt(vx * vx + vy * vy)
+        let lu = std.f32.sqrt(ux * ux + uy * uy)
+        if lv > 2.0 && lu > 2.0 {
+            let delta = std.f32.atan2((vx * uy - vy * ux) / (lv * lu), clampf((vx * ux + vy * uy) / (lv * lu), -1.0, 1.0))
+            bends[8] = clampf(bends[8] + clampf(delta * 0.35 * aim_w, -0.25, 0.25), -0.35, 0.35)
+            fk_build(bx, by, rdx, rdy, bends, mut xs, mut ys)
+        }
+    }
+}
+
+priv fn bone_angles(xs: Vec<f32>, ys: Vec<f32>, mut out: Vec<f32>) {
+    out.truncate(0)
+    for i in 0..BONES {
+        out.push(std.f32.atan2(ys[i + 1] - ys[i], xs[i + 1] - xs[i]))
+    }
+}
+
+/// Take a straight-ARGB picture made for `scale` and cache its premultiplied pixels and rest skeleton.
+pub fn Tentacle.prepare(mut t: Tentacle, move pic: Canvas, scale: f32) {
+    t.made = scale
+    t.pic = pic
+    let (w, h) = (t.pic.w, t.pic.h)
+    if w <= 1 || h <= 1 || t.pic.px.len() != (w * h).to_u64() {
+        t.pic = Canvas {}
+        return
+    }
+    for i in 0..t.pic.px.len() {
+        t.pic.px[i] = premultiplied(t.pic.px[i])
+    }
+    let (rx, ry, ra) = (std.mem.take(mut t.rx), std.mem.take(mut t.ry), std.mem.take(mut t.ra))
+    pose(w.to_f32(), h.to_f32(), 1.0, 0.0, 0.0, false, 0.0, 0.0, mut rx, mut ry)
+    bone_angles(rx, ry, mut ra)
+    t.rx = rx
+    t.ry = ry
+    t.ra = ra
+}
+
+pub fn Tentacle.ready(t: Tentacle, scale: f32) -> bool { t.made == scale }
+pub fn Tentacle.width(t: Tentacle) -> i32 { t.pic.w }
+pub fn Tentacle.height(t: Tentacle) -> i32 { t.pic.h }
+
+priv fn premultiplied(c: u32) -> u32 {
+    let a = c >> 24
+    if a == 255 {
+        return c
+    }
+    let part = a + (a >> 7)
+    let low = (((c & 0xff00ff) * part) >> 8) & 0xff00ff
+    let high = ((((c >> 8) & 0xff) * part) >> 8) & 0xff
+    (a << 24) | low | (high << 8)
+}
+
+@inline
+priv fn faded(c: u32, part: u32) -> u32 {
+    let low = (((c & 0xff00ff) * part) >> 8) & 0xff00ff
+    let high = ((((c >> 8) & 0xff00ff) * part) >> 8) & 0xff00ff
+    low | (high << 8)
+}
+
+@inline
+priv fn laid(below: u32, c: u32) -> u32 {
+    let a = c >> 24
+    let keep = 256 - (a + (a >> 7))
+    let low = (((below & 0xff00ff) * keep) >> 8) & 0xff00ff
+    let high = ((((below >> 8) & 0xff00ff) * keep) >> 8) & 0xff00ff
+    (low | (high << 8)) + c
+}
+
+@inline
+priv fn Canvas.texel(c: Canvas, x: i32, y: i32) -> u32 {
+    if x < 0 || y < 0 || x >= c.w || y >= c.h { 0 } else { c.px[(y * c.w + x).to_u64()] }
+}
+
+/// Squared distance from point `(px, py)` to bone segment `(ax, ay)-(bx, by)`.
+@inline
+priv fn seg_dist2(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let (dx, dy) = (bx - ax, by - ay)
+    let l2 = dx * dx + dy * dy
+    let f = if l2 < 0.0001 { 0.0 } else { unit(((px - ax) * dx + (py - ay) * dy) / l2) }
+    let (ex, ey) = (px - (ax + f * dx), py - (ay + f * dy))
+    ex * ex + ey * ey
+}
+
+/// Smooth C-infinity inverse Linear Blend Skinning from live point `(x, y)` back to rest picture `(sx, sy)`.
+/// Returns `(sx, sy, inside)` where `inside` is false far outside the tentacle envelope.
+priv fn Tentacle.inv_skin(t: Tentacle, x: f32, y: f32, sigma2: f32, max_d2: f32) -> (f32, f32, bool) {
+    let min_d2: f32 = 1.0e30
+    let (wsum, sx_acc, sy_acc): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    for i in 0..BONES {
+        let d2 = seg_dist2(x, y, t.lx[i], t.ly[i], t.lx[i + 1], t.ly[i + 1])
+        if d2 < min_d2 { min_d2 = d2 }
+        // Smooth 4th-order inverse-distance weight: C-infinity everywhere, no Voronoi seams.
+        let denom = d2 + sigma2
+        let w = 1.0 / (denom * denom)
+        // Rigid inverse transform anchored at bone midpoint for minimal shear.
+        let (lmx, lmy) = (0.5 * (t.lx[i] + t.lx[i + 1]), 0.5 * (t.ly[i] + t.ly[i + 1]))
+        let (rmx, rmy) = (0.5 * (t.rx[i] + t.rx[i + 1]), 0.5 * (t.ry[i] + t.ry[i + 1]))
+        let (dx, dy) = (x - lmx, y - lmy)
+        let (c, si) = (t.bcos[i], t.bsin[i])
+        sx_acc += w * (rmx + dx * c - dy * si)
+        sy_acc += w * (rmy + dx * si + dy * c)
+        wsum += w
+    }
+    if min_d2 > max_d2 || wsum <= 0.0 {
+        return (0.0, 0.0, false)
+    }
+    (sx_acc / wsum, sy_acc / wsum, true)
+}
+
+@inline
+priv fn Tentacle.sample(t: Tentacle, sx: f32, sy: f32) -> u32 {
+    let (w, h) = (t.pic.w.to_f32(), t.pic.h.to_f32())
+    if sx < -0.5 || sy < -0.5 || sx > w + 0.5 || sy > h + 0.5 {
+        return 0
+    }
+    // Clamp slightly past the right edge so the anchored base never tears open.
+    let cx = if sx > w - 0.5 { w - 0.5 } else { sx }
+    let (fx, fy) = (std.f32.floor(cx - 0.5), std.f32.floor(sy - 0.5))
+    let (x0, y0) = (fx.to_i32(), fy.to_i32())
+    let (px, py) = (((cx - 0.5 - fx) * 256.0).to_u32(), ((sy - 0.5 - fy) * 256.0).to_u32())
+    let (a, b, c, d) = (t.pic.texel(x0, y0), t.pic.texel(x0 + 1, y0), t.pic.texel(x0, y0 + 1), t.pic.texel(x0 + 1, y0 + 1))
+    if a | b | c | d == 0 {
+        return 0
+    }
+    mixed_pixel(mixed_pixel(a, b, px), mixed_pixel(c, d, px), py)
+}
+
+/// Draw the tentacle with smooth bone skinning, aiming at `(aim_x, aim_y)` (in canvas pixels) when `has_aim`.
+pub fn Tentacle.draw(mut t: Tentacle, mut c: Canvas, left: i32, top: i32, reach: f32, time: f32, idle: f32, has_aim: bool, aim_x: f32, aim_y: f32, area: Region, r: f32) {
+    if t.pic.w == 0 || t.rx.len() != JOINTS || reach <= 0.0 {
+        return
+    }
+    let fade = ease((reach - 0.02) / 0.35)
+    let strength = (fade * 256.0).to_u32()
+    if strength == 0 {
+        return
+    }
+
+    let (lx, ly, la) = (std.mem.take(mut t.lx), std.mem.take(mut t.ly), std.mem.take(mut t.la))
+    let (local_ax, local_ay) = (aim_x - left.to_f32(), aim_y - top.to_f32())
+    pose(t.pic.w.to_f32(), t.pic.h.to_f32(), reach, time, idle, has_aim, local_ax, local_ay, mut lx, mut ly)
+    bone_angles(lx, ly, mut la)
+    t.lx = lx
+    t.ly = ly
+    t.la = la
+
+    t.bcos.truncate(0)
+    t.bsin.truncate(0)
+    for i in 0..BONES {
+        let d = 0.0 - wrap_angle(t.la[i] - t.ra[i])
+        t.bcos.push(std.f32.cos(d))
+        t.bsin.push(std.f32.sin(d))
+    }
+
+    // Bounding box around live skeleton with generous flesh margin.
+    let pad = t.pic.w.to_f32() * 0.24 + 16.0
+    let (lo_x, lo_y, hi_x, hi_y): (f32, f32, f32, f32) = (1.0e9, 1.0e9, -1.0e9, -1.0e9)
+    for k in 0..JOINTS {
+        if t.lx[k] < lo_x { lo_x = t.lx[k] }
+        if t.ly[k] < lo_y { lo_y = t.ly[k] }
+        if t.lx[k] > hi_x { hi_x = t.lx[k] }
+        if t.ly[k] > hi_y { hi_y = t.ly[k] }
+    }
+    let bx0 = std.num.max(std.num.max(left + (lo_x - pad).to_i32(), area.x0), 0)
+    let by0 = std.num.max(std.num.max(top + (lo_y - pad).to_i32(), area.y0), std.num.max(c.top, 0))
+    let bx1 = std.num.min(std.num.min(left + (hi_x + pad).to_i32(), area.x1), c.w)
+    let by1 = std.num.min(std.num.min(top + (hi_y + pad).to_i32(), area.y1), std.num.min(c.bottom, c.h))
+    if bx1 <= bx0 || by1 <= by0 {
+        return
+    }
+
+    // Coarse smooth warp grid (every `CELL` pixels), bilinearly interpolated across each cell.
+    let (gw, gh) = ((bx1 - bx0 + CELL - 1) / CELL + 1, (by1 - by0 + CELL - 1) / CELL + 1)
+    let count = (gw * gh).to_u64()
+    if t.gx.len() < count {
+        t.gx = Vec.filled(count, 0.0f32)
+        t.gy = Vec.filled(count, 0.0f32)
+        t.gok = Vec.filled(count, 0u8)
+    }
+    let sigma = t.pic.w.to_f32() * 0.115
+    let sigma2 = sigma * sigma
+    let max_d = pad + CELL.to_f32() * 1.5
+    let max_d2 = max_d * max_d
+    let (ox, oy) = (left.to_f32() - 0.5, top.to_f32() - 0.5)
+    for gy in 0..gh {
+        for gx in 0..gw {
+            let i = (gy * gw + gx).to_u64()
+            let (sx, sy, ok) = t.inv_skin((bx0 + gx * CELL).to_f32() - ox, (by0 + gy * CELL).to_f32() - oy, sigma2, max_d2)
+            t.gx[i] = sx
+            t.gy[i] = sy
+            t.gok[i] = if ok { 1 } else { 0 }
+        }
+    }
+
+    let round = r.to_i32() + 2
+    let wide = c.w
+    let inv_cell = 1.0 / CELL.to_f32()
+    for cy in 0..gh - 1 {
+        for cx in 0..gw - 1 {
+            let i00 = (cy * gw + cx).to_u64()
+            let (i10, i01, i11) = (i00 + 1, i00 + gw.to_u64(), i00 + gw.to_u64() + 1)
+            if (t.gok[i00] | t.gok[i10] | t.gok[i01] | t.gok[i11]) == 0 {
+                continue
+            }
+            let all_ok = (t.gok[i00] & t.gok[i10] & t.gok[i01] & t.gok[i11]) != 0
+            let (x0, y0) = (bx0 + cx * CELL, by0 + cy * CELL)
+            let (x1, y1) = (std.num.min(x0 + CELL, bx1), std.num.min(y0 + CELL, by1))
+            for y in y0..y1 {
+                let fy = (y - y0).to_f32() * inv_cell
+                let (lx0, rx0) = (t.gx[i00] + (t.gx[i01] - t.gx[i00]) * fy, t.gx[i10] + (t.gx[i11] - t.gx[i10]) * fy)
+                let (ly0, ry0) = (t.gy[i00] + (t.gy[i01] - t.gy[i00]) * fy, t.gy[i10] + (t.gy[i11] - t.gy[i10]) * fy)
+                let corner_row = y < area.y0 + round || y >= area.y1 - round
+                for x in x0..x1 {
+                    let (sx, sy) = if all_ok {
+                        let fx = (x - x0).to_f32() * inv_cell
+                        (lx0 + (rx0 - lx0) * fx, ly0 + (ry0 - ly0) * fx)
+                    } else {
+                        let (px, py, ok) = t.inv_skin(x.to_f32() - ox, y.to_f32() - oy, sigma2, max_d2)
+                        if !ok { continue }
+                        (px, py)
+                    }
+                    let color = t.sample(sx, sy)
+                    if color >> 24 == 0 {
+                        continue
+                    }
+                    let mask = if corner_row && (x < area.x0 + round || x >= area.x1 - round) {
+                        coverage(round_box(x, y, area.x0, area.y0, area.x1, area.y1, r))
+                    } else { 255 }
+                    if mask == 0 {
+                        continue
+                    }
+                    let part = if mask == 255 { strength } else { (strength * mask + 127) / 255 }
+                    let ink = if part >= 256 { color } else { faded(color, part) }
+                    let at = (y * wide + x).to_u64()
+                    c.px[at] = laid(c.px[at], ink)
+                }
+            }
+        }
+    }
+}
+
+/// Load the picture for this scale if needed, then draw the tentacle on the right of the panel's body.
+pub fn Painter.draw_tentacle(mut p: Painter) needs { Disk } {
+    if !p.tentacle.ready(p.scale) {
+        let bytes: Vec<u8> = if !p.hero_path.is_empty() { std.sys.Fs.read(p.hero_path) ?? [] } else { [] }
+        if bytes.is_empty() { bytes = std.sys.Fs.read("assets/octopus-tentacle.png") ?? [] }
+        let pic = try {
+            let whole = image.decode(bytes, image.Caps.default())?
+            // Right two-thirds of the panel body; left stays open for the Most Used quick buttons.
+            let max_w = (WIDTH.to_f32() * 0.63 * p.scale).to_u64()
+            let max_h = ((HEIGHT - HEADER - 24).to_f32() * p.scale).to_u64()
+            let (w, h) = (std.num.max(whole.w.to_u64(), 1), std.num.max(whole.h.to_u64(), 1))
+            let (rw, rh) = if w * max_h > h * max_w { (max_w, h * max_w / w) } else { (w * max_h / h, max_h) }
+            let small = image.resize(whole, std.num.max(rw, 1).to_u32(), std.num.max(rh, 1).to_u32())?
+            canvas_of(small.pixels.clone(), small.w.to_u64(), small.h.to_u64())
+        } catch { _ => Canvas {} }
+        p.tentacle.prepare(move pic, p.scale)
+    }
+    if p.tentacle.width() == 0 {
+        return
+    }
+    let (rx0, ry0, rx1, ry1) = (p.at(0), p.at(0), p.at(WIDTH), p.at(HEIGHT))
+    let body_top = p.at(HEADER) + 1
+    let left = rx1 - p.tentacle.width()
+    let top = body_top + (ry1 - body_top - p.tentacle.height()) / 2 + (8.0 * p.scale).to_i32()
+    let c = std.mem.take(mut p.canvas)
+    c.top = body_top
+    c.bottom = ry1
+    let idle: f32 = if p.moves.on { 1.0 } else { 0.0 }
+    let has_aim = p.moves.has_aim
+    let aim_x = ((p.moves.aim_x.x + MARGIN.to_f32()) * p.scale)
+    let aim_y = ((p.moves.aim_y.x + MARGIN.to_f32()) * p.scale)
+    p.tentacle.draw(mut c, left, top, p.moves.tentacle.x, p.moves.sway, idle, has_aim, aim_x, aim_y, Region { x0: rx0, y0: ry0, x1: rx1, y1: ry1 }, RADIUS.to_f32() * p.scale)
+    c.top = 0
+    c.bottom = c.h
+    p.canvas = c
+}

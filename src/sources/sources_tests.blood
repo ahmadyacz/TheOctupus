@@ -1,0 +1,53 @@
+namespace bloodcast.sources
+
+test "launch lines lose file placeholders and keep quoted words whole" {
+    let w = words_of("env \"A B=1\" /usr/bin/x --url %U --name %c 100%%", "My App")
+    assert w == ["env", "A B=1", "/usr/bin/x", "--url", "--name", "My App", "100%"]
+}
+
+test "later sections of a desktop entry do not replace the main one" {
+    let keys = read_entry("[Desktop Entry]\nName=Browser\nExec=b\n[Desktop Action new]\nName=New Window\nExec=b --new")
+    assert app("b.desktop", keys, "Hyprland") is .Some(i) && i.title == "Browser" && i.run == ["b"]
+}
+
+test "entries hidden or meant for another desktop are left out" {
+    assert app("a", read_entry("[Desktop Entry]\nName=A\nExec=a\nNoDisplay=true"), "Hyprland") is .None
+    assert app("a", read_entry("[Desktop Entry]\nName=A\nExec=a\nOnlyShowIn=KDE;GNOME;"), "Hyprland") is .None
+    assert app("a", read_entry("[Desktop Entry]\nName=A\nExec=a\nOnlyShowIn=Hyprland;"), "Hyprland") is .Some(_)
+}
+
+test "links to folders decode spaces, letters and broken codes" {
+    assert plain("/a%20b/caf%C3%A9") == "/a b/café"
+    assert plain("/100%") == "/100%"
+    assert plain("/x%zz") == "/x%zz"
+}
+
+test "listening ports are read for both kinds of address and every process that shares one, also without a known one" {
+    let got = listeners("LISTEN 0 511 *:3000 *:* users:((\"node\",pid=41,fd=20),(\"node\",pid=42,fd=20))\nLISTEN 0 128 [::1]:631 [::]:*\n")
+    assert got == [(3000, 41), (3000, 42), (631, 0)]
+}
+
+test "only a service of the user's own counts, not the manager around everything" {
+    assert service_of("0::/user.slice/user-1000.slice/user@1000.service/app.slice/web.service\n") == "web.service"
+    assert service_of("0::/user.slice/user-1000.slice/user@1000.service") == ""
+    assert service_of("0::/user.slice/a/app-x.scope") == ""
+}
+
+test "interpreters are known by name with any version, and by what they run" {
+    assert interprets("python3.14") && interprets("Python") && interprets("node") && interprets("bash")
+    assert !interprets("chrome") && !interprets("nodemon")
+    assert script_of(["node", "--inspect", "/srv/app/server.js", "x"]) == "server.js"
+    assert script_of(["bash"]) == ""
+}
+
+test "a tray program without a title is named from its id" {
+    assert tray_name("", "", "chrome_status_icon_1") == "Chrome"
+    assert tray_name("", "Slack: 3 new", "slack") == "Slack"
+    assert tray_name("", "", "org.example.Notes") == "Notes"
+    assert clean_label("_Save a__b") == "Save a_b"
+}
+
+test "each address lsof prints belongs to the process above it" {
+    assert listed_ports("p501\nf12\nn*:5173\nn[::1]:5173\np77\nf3\nn127.0.0.1:8080\n") == [(5173, 501), (8080, 77)]
+    assert listed_ports("p1\nnlocalhost\n").is_empty()
+}

@@ -1,0 +1,22 @@
+namespace bloodcast.draw
+
+test "tentacle spine pose keeps base anchored, sways smoothly, and aims at selected button" {
+    let (xs0, ys0): (Vec<f32>, Vec<f32>) = ([], [])
+    let (xs1, ys1): (Vec<f32>, Vec<f32>) = ([], [])
+    let (xs2, ys2): (Vec<f32>, Vec<f32>) = ([], [])
+    let (xs_top, ys_top): (Vec<f32>, Vec<f32>) = ([], [])
+    let (xs_bot, ys_bot): (Vec<f32>, Vec<f32>) = ([], [])
+    pose(520.0, 369.0, 0.0, 0.0, 0.0, false, 0.0, 0.0, mut xs0, mut ys0)
+    pose(520.0, 369.0, 1.0, 0.0, 0.0, false, 0.0, 0.0, mut xs1, mut ys1)
+    pose(520.0, 369.0, 1.0, 3.0, 1.0, false, 0.0, 0.0, mut xs2, mut ys2)
+    pose(520.0, 369.0, 1.0, 0.0, 0.0, true, 15.0, 60.0, mut xs_top, mut ys_top)
+    pose(520.0, 369.0, 1.0, 0.0, 0.0, true, 15.0, 310.0, mut xs_bot, mut ys_bot)
+    assert xs0.len() == 10 && xs1.len() == 10 && xs2.len() == 10
+    // Base starts tucked to the right at reach=0 and arrives at right edge at reach=1.
+    assert xs0[0] > xs1[0]
+    // During idle sway, base stays anchored while tip moves organically.
+    assert xs1[0] == xs2[0] && ys1[0] == ys2[0]
+    assert xs1[9] != xs2[9] || ys1[9] != ys2[9]
+    // Aiming at bottom button lowers the tip noticeably compared to aiming at top button.
+    assert ys_bot[9] > ys_top[9] + 50.0
+}

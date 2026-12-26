@@ -1,0 +1,457 @@
+/// System tray icon on Linux via StatusNotifierItem and DBusMenu over the session bus.
+namespace bloodcast.sys
+
+priv const ITEM_PATH: str = "/StatusNotifierItem"
+priv const MENU_PATH: str = "/MenuBar"
+priv const SNI_IFACE: str = "org.kde.StatusNotifierItem"
+priv const MENU_IFACE: str = "com.canonical.dbusmenu"
+priv const PROPS_IFACE: str = "org.freedesktop.DBus.Properties"
+priv const INTROSPECT_IFACE: str = "org.freedesktop.DBus.Introspectable"
+priv const PEER_IFACE: str = "org.freedesktop.DBus.Peer"
+priv const WATCHER_BUS: str = "org.kde.StatusNotifierWatcher"
+
+priv const MENU_TOGGLE: i32 = 1
+priv const MENU_EVERYTHING: i32 = 2
+priv const MENU_CLIPBOARD: i32 = 3
+priv const MENU_SETTINGS: i32 = 4
+priv const MENU_SEP: i32 = 5
+priv const MENU_QUIT: i32 = 6
+
+priv enum VariantVal {
+    S(str)
+    O(str)
+    I(i32)
+    U(u32)
+    B(bool)
+    EmptyPixmaps
+    EmptyStrings
+}
+
+pub struct TrayIcon {
+    pub fd: i32 = -1
+    priv got: Vec<u8> = []
+    priv serial: u32 = 0
+    priv icon_dir: str = ""
+    priv bus_name: str = ""
+}
+
+pub fn TrayIcon.none() -> TrayIcon { TrayIcon {} }
+
+priv fn tray_bus_name() -> str needs { std.sys.Fs } {
+    let pid = std.sys.Fs.read_link("/proc/self") ?? ""
+    if pid.is_empty() { "org.theoctopus.launcher" } else { "org.kde.StatusNotifierItem-$pid-1" }
+}
+
+pub fn TrayIcon.open() -> TrayIcon needs { BusNeeds } {
+    if !(std.os.target() is .Linux) {
+        return TrayIcon {}
+    }
+    let address = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "unix:path=${std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""}/bus"
+    let first: Vec<str> = address.split(",")
+    let path = first[0].replace("unix:path=", "")
+    let .Some(raw) = connect(path) else { return TrayIcon {} }
+    let t = TrayIcon { fd: raw, icon_dir: "${data_dir()}/icons/hicolor/512x512/apps", bus_name: tray_bus_name() }
+    t.write(std.bytes.of_str("\0AUTH EXTERNAL\r\nDATA\r\n"))
+    let until = std.sys.Clock.now() + 300_000_000
+    while !std.text.from_utf8_lossy(t.got).contains("OK ") {
+        if !t.read_until(until) {
+            t.close()
+            return TrayIcon {}
+        }
+    }
+    t.got = []
+    t.write(std.bytes.of_str("BEGIN\r\n"))
+    t.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", [])
+    t.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "su", [.S(t.bus_name.clone()), .U(0)])
+    t.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", [.S("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.kde.StatusNotifierWatcher'")])
+    t.register()
+    t
+}
+
+pub fn TrayIcon.close(mut t: TrayIcon) needs { BusNeeds } {
+    if t.fd >= 0 {
+        close(t.fd)
+    }
+    t.fd = -1
+    t.got = []
+}
+
+priv fn TrayIcon.register(mut t: TrayIcon) needs { BusNeeds } {
+    t.call(WATCHER_BUS, "/StatusNotifierWatcher", WATCHER_BUS, "RegisterStatusNotifierItem", "s", [.S(t.bus_name.clone())])
+}
+
+priv fn TrayIcon.call(mut t: TrayIcon, dest: str, path: str, face: str, member: str, sign: str, params: Vec<Param>) needs { BusNeeds } {
+    if t.fd < 0 { return }
+    t.serial += 1
+    t.write(pack_call(t.serial, dest, path, face, member, sign, params))
+}
+
+priv fn TrayIcon.write(t: TrayIcon, data: Vec<u8>) needs { BusNeeds } {
+    if t.fd < 0 { return }
+    let fd = std.os.from_raw(t.fd)
+    std.sys.Net.send(fd, data) ?? ()
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn TrayIcon.read_until(mut t: TrayIcon, until: u64) -> bool needs { BusNeeds } {
+    let now = std.sys.Clock.now()
+    if now >= until || t.fd < 0 {
+        return false
+    }
+    let ready: Vec<std.sys.PollEvent> = []
+    let n = try {
+        let p = std.sys.Poll.open()?
+        std.sys.Poll.register(mut p, t.fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.wait(mut p, mut ready, .Some(until - now))?
+    } catch { _ => 0u64 }
+    if n == 0 {
+        return false
+    }
+    t.read_once()
+}
+
+priv fn TrayIcon.read_once(mut t: TrayIcon) -> bool needs { BusNeeds } {
+    if t.fd < 0 { return false }
+    let more = std.bytes.Bytes.new()
+    let fd = std.os.from_raw(t.fd)
+    let got = std.sys.Net.recv_upto(fd, mut more, 65536) ?? 0
+    let _ = std.os.into_raw(move fd)
+    for x in (move more).into_vec() { t.got.push(x) }
+    if got == 0 {
+        t.close()
+    }
+    got > 0
+}
+
+/// Process incoming bus messages and return any launcher command letters ('t', 'c', 'g', 'q').
+pub fn TrayIcon.step(mut t: TrayIcon) -> Vec<u8> needs { BusNeeds } {
+    let cmds: Vec<u8> = []
+    if !t.read_once() {
+        return cmds
+    }
+    while unpack_message(mut t.got) is .Some(m) {
+        if m.kind == 4 && m.member == "NameOwnerChanged" {
+            if m.args.len() >= 3 && m.args[0].text() == WATCHER_BUS && !m.args[2].text().is_empty() {
+                t.register()
+            }
+        } else if m.kind == 1 {
+            t.handle_call(m, mut cmds)
+        }
+    }
+    cmds
+}
+
+// ---- wire encoding for replies & variants
+
+priv fn patch_u32(mut b: Vec<u8>, at: u64, v: u32) {
+    b[at] = (v & 255).to_u8()
+    b[at + 1] = ((v >> 8) & 255).to_u8()
+    b[at + 2] = ((v >> 16) & 255).to_u8()
+    b[at + 3] = ((v >> 24) & 255).to_u8()
+}
+
+priv fn field_u32(mut b: Vec<u8>, code: u8, v: u32) {
+    pad(mut b, 8)
+    b.push(code)
+    sign_to(mut b, "u")
+    u32_to(mut b, v)
+}
+
+priv fn pack_reply(serial: u32, reply_to: u32, dest: str, sign: str, body: Vec<u8>) -> Vec<u8> {
+    let fields: Vec<u8> = []
+    field_u32(mut fields, 5, reply_to)
+    if !dest.is_empty() { field_to(mut fields, 6, "s", dest) }
+    if !sign.is_empty() { field_to(mut fields, 8, "g", sign) }
+    let out: Vec<u8> = ['l', 2, 0, 1]
+    u32_to(mut out, body.len().to_u32())
+    u32_to(mut out, serial)
+    u32_to(mut out, fields.len().to_u32())
+    for x in fields { out.push(x) }
+    pad(mut out, 8)
+    for x in body { out.push(x) }
+    out
+}
+
+priv fn pack_error(serial: u32, reply_to: u32, dest: str, name: str, msg: str) -> Vec<u8> {
+    let body: Vec<u8> = []
+    text_to(mut body, msg)
+    let fields: Vec<u8> = []
+    field_to(mut fields, 4, "s", name)
+    field_u32(mut fields, 5, reply_to)
+    if !dest.is_empty() { field_to(mut fields, 6, "s", dest) }
+    field_to(mut fields, 8, "g", "s")
+    let out: Vec<u8> = ['l', 3, 0, 1]
+    u32_to(mut out, body.len().to_u32())
+    u32_to(mut out, serial)
+    u32_to(mut out, fields.len().to_u32())
+    for x in fields { out.push(x) }
+    pad(mut out, 8)
+    for x in body { out.push(x) }
+    out
+}
+
+priv fn write_variant(mut b: Vec<u8>, v: VariantVal) {
+    match v {
+        .S(s) => {
+            sign_to(mut b, "s")
+            text_to(mut b, s)
+        }
+        .O(s) => {
+            sign_to(mut b, "o")
+            text_to(mut b, s)
+        }
+        .I(n) => {
+            sign_to(mut b, "i")
+            u32_to(mut b, n.to_u32())
+        }
+        .U(n) => {
+            sign_to(mut b, "u")
+            u32_to(mut b, n)
+        }
+        .B(flag) => {
+            sign_to(mut b, "b")
+            u32_to(mut b, if flag { 1 } else { 0 })
+        }
+        .EmptyPixmaps => {
+            sign_to(mut b, "a(iiay)")
+            u32_to(mut b, 0)
+            pad(mut b, 8)
+        }
+        .EmptyStrings => {
+            sign_to(mut b, "as")
+            u32_to(mut b, 0)
+        }
+    }
+}
+
+priv fn write_dict(mut b: Vec<u8>, entries: Vec<(str, VariantVal)>) {
+    pad(mut b, 4)
+    let len_at = b.len()
+    u32_to(mut b, 0)
+    pad(mut b, 8)
+    let start = b.len()
+    for (k, v) in entries {
+        pad(mut b, 8)
+        text_to(mut b, k)
+        write_variant(mut b, v)
+    }
+    patch_u32(mut b, len_at, (b.len() - start).to_u32())
+}
+
+// ---- StatusNotifierItem & DBusMenu properties and handlers
+
+priv fn sni_props(icon_dir: str) -> Vec<(str, VariantVal)> {
+    [
+        ("Category", .S("ApplicationStatus"))
+        ("Id", .S("the-octopus"))
+        ("Title", .S("The Octopus"))
+        ("Status", .S("Active"))
+        ("WindowId", .I(0))
+        ("IconName", .S("the-octopus"))
+        ("IconThemePath", .S(icon_dir.clone()))
+        ("OverlayIconName", .S(""))
+        ("AttentionIconName", .S(""))
+        ("AttentionMovieName", .S(""))
+        ("Menu", .O(MENU_PATH))
+        ("ItemIsMenu", .B(false))
+        ("IconPixmap", .EmptyPixmaps)
+        ("OverlayIconPixmap", .EmptyPixmaps)
+        ("AttentionIconPixmap", .EmptyPixmaps)
+    ]
+}
+
+priv fn menu_props() -> Vec<(str, VariantVal)> {
+    [
+        ("Version", .U(3))
+        ("TextDirection", .S("ltr"))
+        ("Status", .S("normal"))
+        ("IconThemePath", .EmptyStrings)
+    ]
+}
+
+priv fn menu_item_props(id: i32) -> Vec<(str, VariantVal)> {
+    match id {
+        0 => [("children-display", .S("submenu"))]
+        1 => [("label", .S("Toggle The Octopus")), ("enabled", .B(true)), ("visible", .B(true))]
+        2 => [("label", .S("Everything Search")), ("enabled", .B(true)), ("visible", .B(true))]
+        3 => [("label", .S("Clipboard History")), ("enabled", .B(true)), ("visible", .B(true))]
+        4 => [("label", .S("Settings")), ("enabled", .B(true)), ("visible", .B(true))]
+        5 => [("type", .S("separator")), ("visible", .B(true))]
+        6 => [("label", .S("Quit The Octopus")), ("enabled", .B(true)), ("visible", .B(true))]
+        _ => []
+    }
+}
+
+priv fn pack_menu_layout(parent_id: i32) -> Vec<u8> {
+    let body: Vec<u8> = []
+    u32_to(mut body, 1)
+    pad(mut body, 8)
+    u32_to(mut body, parent_id.to_u32())
+    write_dict(mut body, menu_item_props(parent_id))
+    pad(mut body, 4)
+    let av_len_at = body.len()
+    u32_to(mut body, 0)
+    let av_start = body.len()
+    if parent_id == 0 {
+        for id in [MENU_TOGGLE, MENU_EVERYTHING, MENU_CLIPBOARD, MENU_SETTINGS, MENU_SEP, MENU_QUIT] {
+            sign_to(mut body, "(ia{sv}av)")
+            pad(mut body, 8)
+            u32_to(mut body, id.to_u32())
+            write_dict(mut body, menu_item_props(id))
+            u32_to(mut body, 0)
+        }
+    }
+    patch_u32(mut body, av_len_at, (body.len() - av_start).to_u32())
+    body
+}
+
+priv fn menu_command(id: i32) -> u8 {
+    match id {
+        1 => 't'
+        2 => 'v'
+        3 => 'c'
+        4 => 'g'
+        6 => 'q'
+        _ => 0
+    }
+}
+
+priv fn TrayIcon.reply(mut t: TrayIcon, m: DbusMsg, sign: str, body: Vec<u8>) needs { BusNeeds } {
+    t.serial += 1
+    t.write(pack_reply(t.serial, m.serial, m.sender, sign, body))
+}
+
+priv fn TrayIcon.error(mut t: TrayIcon, m: DbusMsg, name: str, msg: str) needs { BusNeeds } {
+    t.serial += 1
+    t.write(pack_error(t.serial, m.serial, m.sender, name, msg))
+}
+
+priv fn introspect_xml(path: str) -> str {
+    if path == ITEM_PATH {
+        "<node><interface name=\"org.kde.StatusNotifierItem\"><property name=\"Category\" type=\"s\" access=\"read\"/><property name=\"Id\" type=\"s\" access=\"read\"/><property name=\"Title\" type=\"s\" access=\"read\"/><property name=\"Status\" type=\"s\" access=\"read\"/><property name=\"WindowId\" type=\"i\" access=\"read\"/><property name=\"IconName\" type=\"s\" access=\"read\"/><property name=\"IconThemePath\" type=\"s\" access=\"read\"/><property name=\"Menu\" type=\"o\" access=\"read\"/><property name=\"ItemIsMenu\" type=\"b\" access=\"read\"/><method name=\"Activate\"><arg name=\"x\" type=\"i\" direction=\"in\"/><arg name=\"y\" type=\"i\" direction=\"in\"/></method><method name=\"SecondaryActivate\"><arg name=\"x\" type=\"i\" direction=\"in\"/><arg name=\"y\" type=\"i\" direction=\"in\"/></method><method name=\"ContextMenu\"><arg name=\"x\" type=\"i\" direction=\"in\"/><arg name=\"y\" type=\"i\" direction=\"in\"/></method><method name=\"ProvideXdgActivationToken\"><arg name=\"token\" type=\"s\" direction=\"in\"/></method></interface></node>"
+    } else if path == MENU_PATH {
+        "<node><interface name=\"com.canonical.dbusmenu\"><property name=\"Version\" type=\"u\" access=\"read\"/><property name=\"TextDirection\" type=\"s\" access=\"read\"/><property name=\"Status\" type=\"s\" access=\"read\"/><property name=\"IconThemePath\" type=\"as\" access=\"read\"/><method name=\"GetLayout\"><arg type=\"i\" name=\"parentId\" direction=\"in\"/><arg type=\"i\" name=\"recursionDepth\" direction=\"in\"/><arg type=\"as\" name=\"propertyNames\" direction=\"in\"/><arg type=\"u\" name=\"revision\" direction=\"out\"/><arg type=\"(ia{sv}av)\" name=\"layout\" direction=\"out\"/></method><method name=\"GetGroupProperties\"><arg type=\"ai\" name=\"ids\" direction=\"in\"/><arg type=\"as\" name=\"propertyNames\" direction=\"in\"/><arg type=\"a(ia{sv})\" name=\"properties\" direction=\"out\"/></method><method name=\"AboutToShow\"><arg type=\"i\" name=\"id\" direction=\"in\"/><arg type=\"b\" name=\"needUpdate\" direction=\"out\"/></method><method name=\"Event\"><arg type=\"i\" name=\"id\" direction=\"in\"/><arg type=\"s\" name=\"eventId\" direction=\"in\"/><arg type=\"v\" name=\"data\" direction=\"in\"/><arg type=\"u\" name=\"timestamp\" direction=\"in\"/></method></interface></node>"
+    } else {
+        "<node><node name=\"StatusNotifierItem\"/><node name=\"MenuBar\"/></node>"
+    }
+}
+
+priv fn TrayIcon.handle_call(mut t: TrayIcon, m: DbusMsg, mut cmds: Vec<u8>) needs { BusNeeds } {
+    if m.face == PEER_IFACE && m.member == "Ping" {
+        t.reply(m, "", [])
+        return
+    }
+    if m.face == INTROSPECT_IFACE && m.member == "Introspect" {
+        let body: Vec<u8> = []
+        text_to(mut body, introspect_xml(m.path))
+        t.reply(m, "s", body)
+        return
+    }
+    if m.face == PROPS_IFACE {
+        let target_iface = if m.args.len() > 0 { m.args[0].text() } else { "" }
+        let props = if m.path == MENU_PATH || target_iface == MENU_IFACE { menu_props() } else { sni_props(t.icon_dir) }
+        if m.member == "GetAll" {
+            let body: Vec<u8> = []
+            write_dict(mut body, props)
+            t.reply(m, "a{sv}", body)
+            return
+        }
+        if m.member == "Get" {
+            let prop = if m.args.len() > 1 { m.args[1].text() } else { "" }
+            for (k, v) in props {
+                if k == prop {
+                    let body: Vec<u8> = []
+                    write_variant(mut body, v)
+                    t.reply(m, "v", body)
+                    return
+                }
+            }
+            t.error(m, "org.freedesktop.DBus.Error.UnknownProperty", "unknown property $prop")
+            return
+        }
+    }
+    if m.path == ITEM_PATH || m.face == SNI_IFACE {
+        match m.member {
+            "Activate" | "SecondaryActivate" | "ContextMenu" => {
+                cmds.push('t')
+                t.reply(m, "", [])
+            }
+            "ProvideXdgActivationToken" | "Scroll" => t.reply(m, "", [])
+            _ => t.error(m, "org.freedesktop.DBus.Error.UnknownMethod", "unknown method ${m.member}")
+        }
+        return
+    }
+    if m.path == MENU_PATH || m.face == MENU_IFACE {
+        match m.member {
+            "GetLayout" => {
+                let parent = if m.args.len() > 0 { m.args[0].num(0).to_i32() } else { 0 }
+                t.reply(m, "u(ia{sv}av)", pack_menu_layout(parent))
+            }
+            "GetGroupProperties" => {
+                let body: Vec<u8> = []
+                pad(mut body, 4)
+                let len_at = body.len()
+                u32_to(mut body, 0)
+                pad(mut body, 8)
+                let start = body.len()
+                if m.args.len() > 0 {
+                    for item in m.args[0].list() {
+                        let id = item.num(0).to_i32()
+                        pad(mut body, 8)
+                        u32_to(mut body, id.to_u32())
+                        write_dict(mut body, menu_item_props(id))
+                    }
+                }
+                patch_u32(mut body, len_at, (body.len() - start).to_u32())
+                t.reply(m, "a(ia{sv})", body)
+            }
+            "GetProperty" => {
+                let id = if m.args.len() > 0 { m.args[0].num(0).to_i32() } else { 0 }
+                let name = if m.args.len() > 1 { m.args[1].text() } else { "" }
+                for (k, v) in menu_item_props(id) {
+                    if k == name {
+                        let body: Vec<u8> = []
+                        write_variant(mut body, v)
+                        t.reply(m, "v", body)
+                        return
+                    }
+                }
+                t.error(m, "org.freedesktop.DBus.Error.UnknownProperty", "unknown menu property $name")
+            }
+            "AboutToShow" => {
+                let body: Vec<u8> = []
+                u32_to(mut body, 0)
+                t.reply(m, "b", body)
+            }
+            "AboutToShowGroup" => {
+                let body: Vec<u8> = []
+                u32_to(mut body, 0)
+                u32_to(mut body, 0)
+                t.reply(m, "aiai", body)
+            }
+            "Event" => {
+                if m.args.len() >= 2 && m.args[1].text() == "clicked" {
+                    let c = menu_command(m.args[0].num(0).to_i32())
+                    if c != 0 { cmds.push(c) }
+                }
+                t.reply(m, "", [])
+            }
+            "EventGroup" => {
+                if m.args.len() > 0 {
+                    for ev in m.args[0].list() {
+                        if ev.at(1).text() == "clicked" {
+                            let c = menu_command(ev.at(0).num(0).to_i32())
+                            if c != 0 { cmds.push(c) }
+                        }
+                    }
+                }
+                let body: Vec<u8> = []
+                u32_to(mut body, 0)
+                t.reply(m, "ai", body)
+            }
+            _ => t.error(m, "org.freedesktop.DBus.Error.UnknownMethod", "unknown menu method ${m.member}")
+        }
+        return
+    }
+    t.error(m, "org.freedesktop.DBus.Error.UnknownMethod", "unknown method ${m.member}")
+}

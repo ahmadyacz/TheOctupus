@@ -1,0 +1,217 @@
+/// Text being edited, usually one line: caret, selection, undo. No drawing and no system access.
+namespace bloodcast.edit
+
+priv struct Past { text: str, caret: u64 }
+
+pub struct Field {
+    pub text: str = ""
+    /// Byte offsets. What lies between them is selected.
+    pub caret: u64 = 0
+    pub anchor: u64 = 0
+    /// Keeps line breaks, and Enter makes one.
+    pub lines: bool = false
+    priv undo: Vec<Past> = []
+    priv redo: Vec<Past> = []
+}
+
+@derive(Eq, Show)
+pub enum Edit {
+    /// Not a key for a text field.
+    Ignored
+    Changed
+    /// Only the caret or the selection moved.
+    Moved
+    /// Put this on the clipboard. The text may have changed as well.
+    Copy(str)
+    /// Fetch the clipboard and call `insert`.
+    Paste
+}
+
+pub fn Field.new() -> Field { Field {} }
+
+/// Text of many lines.
+pub fn Field.page(text: str, caret: u64) -> Field { Field { text: text.clone(), caret, anchor: caret, lines: true } }
+
+pub fn Field.selection(f: Field) -> (u64, u64) { if f.anchor < f.caret { (f.anchor, f.caret) } else { (f.caret, f.anchor) } }
+
+pub fn Field.selected(f: Field) -> str {
+    let (from, to) = f.selection()
+    f.text[from..to].clone()
+}
+
+/// Replace everything, as when a new search starts.
+pub fn Field.set(mut f: Field, text: str) {
+    f = Field { text: text.clone(), caret: text.len(), anchor: text.len(), lines: f.lines }
+}
+
+priv fn Field.replace(mut f: Field, from: u64, to: u64, with: str) {
+    f.undo.push(Past { text: f.text.clone(), caret: f.caret })
+    f.redo.clear()
+    let t = f.text.clone()
+    f.text = "${t[0..from]}$with${t[to..t.len()]}"
+    f.caret = from + with.len()
+    f.anchor = f.caret
+}
+
+/// Type `text` over the selection. In one line, line breaks become spaces.
+pub fn Field.insert(mut f: Field, text: str) {
+    let (from, to) = f.selection()
+    let clean = text.replace("\r", "")
+    f.replace(from, to, if f.lines { clean } else { clean.replace("\n", " ") })
+}
+
+priv fn before(s: str, at: u64) -> u64 { if at == 0 { 0 } else { s.floor_char_boundary(at - 1) } }
+
+priv fn after(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() {
+        i += 1
+        if s.is_char_boundary(i) {
+            break
+        }
+    }
+    i
+}
+
+priv fn word_before(s: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && s.byte(i - 1) == ' ' { i -= 1 }
+    while i > 0 && s.byte(i - 1) != ' ' { i -= 1 }
+    i
+}
+
+priv fn word_after(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && s.byte(i) == ' ' { i += 1 }
+    while i < s.len() && s.byte(i) != ' ' { i += 1 }
+    i
+}
+
+priv fn line_start(s: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && s.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+priv fn line_end(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && s.byte(i) != '\n' { i += 1 }
+    i
+}
+
+/// About the same place one line up or down, or the very start or end when there is none.
+priv fn other_line(s: str, at: u64, down: bool) -> u64 {
+    let start = line_start(s, at)
+    let across = at - start
+    let from = if down {
+        let stop = line_end(s, at)
+        if stop == s.len() {
+            return stop
+        }
+        stop + 1
+    } else {
+        if start == 0 {
+            return 0
+        }
+        line_start(s, start - 1)
+    }
+    let stop = line_end(s, from)
+    s.floor_char_boundary(if from + across < stop { from + across } else { stop })
+}
+
+/// Move the caret, taking the anchor along unless Shift extends the selection.
+priv fn Field.go(mut f: Field, to: u64, extend: bool) -> Edit {
+    if f.caret == to && (extend || f.anchor == to) {
+        return .Ignored
+    }
+    f.caret = to
+    if !extend {
+        f.anchor = to
+    }
+    .Moved
+}
+
+priv fn Field.back(mut f: Field, to_redo: bool) -> Edit {
+    let last = if to_redo { (try f.undo.pop()).ok() } else { (try f.redo.pop()).ok() }
+    let .Some(p) = last else { return .Ignored }
+    let now = Past { text: f.text.clone(), caret: f.caret }
+    if to_redo { f.redo.push(now) } else { f.undo.push(now) }
+    f.text = p.text.clone()
+    f.caret = p.caret
+    f.anchor = p.caret
+    .Changed
+}
+
+/// `sym` is an xkb keysym; `typed` is the text the key stands for.
+pub fn Field.key(mut f: Field, sym: u32, mods: u32, typed: str) -> Edit {
+    let ctrl = mods & bloodcast.wayland.CTRL != 0
+    let shift = mods & bloodcast.wayland.SHIFT != 0
+    if mods & (bloodcast.wayland.ALT | bloodcast.wayland.SUPER) != 0 {
+        return .Ignored
+    }
+    let (from, to) = f.selection()
+    let some = from != to
+    let end = f.text.len()
+    match sym {
+        // Backspace and Delete take the selection, or else a letter or a word.
+        0xff08 => {
+            let start = if some { from } else if ctrl { word_before(f.text, from) } else { before(f.text, from) }
+            if start == to {
+                return .Ignored
+            }
+            f.replace(start, to, "")
+            .Changed
+        }
+        0xffff => {
+            let stop = if some { to } else if ctrl { word_after(f.text, to) } else { after(f.text, to) }
+            if stop == from {
+                return .Ignored
+            }
+            f.replace(from, stop, "")
+            .Changed
+        }
+        0xff51 => {
+            let at = if some && !shift && !ctrl { from } else if ctrl { word_before(f.text, f.caret) } else { before(f.text, f.caret) }
+            f.go(at, shift)
+        }
+        0xff53 => {
+            let at = if some && !shift && !ctrl { to } else if ctrl { word_after(f.text, f.caret) } else { after(f.text, f.caret) }
+            f.go(at, shift)
+        }
+        0xff50 => f.go(if ctrl { 0 } else { line_start(f.text, f.caret) }, shift)
+        0xff57 => f.go(if ctrl { end } else { line_end(f.text, f.caret) }, shift)
+        0xff0d | 0xff8d if f.lines && !ctrl => {
+            f.insert("\n")
+            .Changed
+        }
+        0xff52 | 0xff54 if f.lines && !ctrl => f.go(other_line(f.text, f.caret, sym == 0xff54), shift)
+        _ => {
+            if ctrl {
+                // Shift gives capitals.
+                let letter = if sym >= 'A' && sym <= 'Z' { sym + 32 } else { sym }
+                if letter == 'a' && end > 0 {
+                    f.anchor = 0
+                    f.caret = end
+                    .Moved
+                } else if letter == 'c' && some && !shift {
+                    .Copy(f.selected())
+                } else if letter == 'x' && some && !shift {
+                    let cut = f.selected()
+                    f.replace(from, to, "")
+                    .Copy(cut)
+                } else if letter == 'v' && !shift {
+                    .Paste
+                } else if letter == 'z' {
+                    f.back(!shift)
+                } else {
+                    .Ignored
+                }
+            } else if typed.is_empty() {
+                .Ignored
+            } else {
+                f.insert(typed)
+                .Changed
+            }
+        }
+    }
+}

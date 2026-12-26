@@ -1,0 +1,131 @@
+/// What can be done with the selected item, and the keys for it.
+namespace bloodcast.launcher
+
+pub struct Action {
+    pub id: str
+    pub title: str
+    pub icon: str
+    /// As shown on the key caps, such as "Ctrl Shift O". It is also what the keys are read from.
+    pub keys: str = ""
+    /// Starts a new group.
+    pub divider: bool = false
+    pub danger: bool = false
+}
+
+/// The order decides what Enter, Ctrl+Enter and Ctrl+Shift+Enter do.
+pub fn actions_for(i: bloodcast.sources.Item, favorite: bool, used: bool) -> Vec<Action> {
+    let out: Vec<Action> = [Action { id: "run", title: i.verb.clone(), icon: "open", keys: "↵" }]
+    if !i.open.is_empty() {
+        out.push(Action { id: "focus", title: "Switch to Window", icon: "window", keys: "Ctrl ↵" })
+    }
+    if !i.tray.is_empty() && i.section != bloodcast.sources.TRAY {
+        out.push(Action { id: "tray-menu", title: "Show Tray Menu", icon: "menu", keys: "Ctrl T" })
+    }
+    if i.section == bloodcast.sources.PORTS || i.section == bloodcast.sources.RUNNING {
+        if i.section == bloodcast.sources.PORTS {
+            out.push(Action { id: "copy-link", title: "Copy Address", icon: "copy", keys: "Ctrl ↵" })
+        }
+        if !i.program.is_empty() {
+            if i.section == bloodcast.sources.PORTS {
+                out.push(Action { id: "program-quit", title: "Quit What Uses It", icon: "power", keys: "Ctrl Shift Q", divider: true, danger: true })
+            }
+            out.push(Action { id: "program-restart", title: "Restart", icon: "reset", keys: "Ctrl R" })
+            out.push(Action { id: "program-force", title: "Force Quit", icon: "trash", keys: "Shift ↵", danger: true })
+        }
+        return out
+    }
+    if i.section == bloodcast.sources.QUICKLINKS {
+        for a in link_actions() { out.push(a.clone()) }
+    }
+    if !i.path.is_empty() {
+        out.push(Action { id: "reveal", title: "Show in File Manager", icon: "folder", keys: "Ctrl Alt ↵" })
+    }
+    if favorite {
+        out.push(Action { id: "favorite", title: "Remove from Favorites", icon: "star", keys: "Ctrl Shift F", divider: true })
+        out.push(Action { id: "favorite-up", title: "Move Up in Favorites", icon: "up", keys: "Ctrl Shift ↑" })
+        out.push(Action { id: "favorite-down", title: "Move Down in Favorites", icon: "down", keys: "Ctrl Shift ↓" })
+    } else {
+        out.push(Action { id: "favorite", title: "Add to Favorites", icon: "star", keys: "Ctrl Shift F", divider: true })
+    }
+    if !i.path.is_empty() {
+        out.push(Action { id: "copy-path", title: "Copy Path", icon: "copy", keys: "Ctrl Alt C", divider: true })
+    }
+    out.push(Action { id: "copy-name", title: "Copy Name", icon: "copy", keys: "Alt Shift C", divider: i.path.is_empty() })
+    out.push(Action { id: "configure", title: "Set Alias or Hotkey", icon: "gear", keys: "Ctrl Shift ," })
+    if !i.open.is_empty() {
+        out.push(Action { id: "close", title: "Quit ${i.title}", icon: "power", keys: "Ctrl Shift Q", divider: true, danger: true })
+    }
+    if used {
+        out.push(Action { id: "forget", title: "Reset Ranking", icon: "reset", divider: true })
+    }
+    out
+}
+
+/// `app` is where a paste would go.
+pub fn clip_actions(c: bloodcast.clips.Clip, app: str, paste_first: bool) -> Vec<Action> {
+    let kind = c.kind()
+    let out: Vec<Action> = [
+        Action { id: "clip-paste", title: if app.is_empty() { "Paste" } else { "Paste to $app" }, icon: "paste", keys: if paste_first { "↵" } else { "Ctrl ↵" } },
+        Action { id: "clip-copy", title: "Copy to Clipboard", icon: "copy", keys: if paste_first { "Ctrl ↵" } else { "↵" } }
+    ]
+    if !paste_first {
+        out.swap(0, 1)
+    }
+    if kind == "Link" {
+        out.push(Action { id: "clip-open", title: "Open in Browser", icon: "globe", keys: "Ctrl O" })
+    }
+    out.push(Action { id: "clip-pin", title: if c.pinned { "Unpin Entry" } else { "Pin Entry" }, icon: "pin", keys: "Ctrl .", divider: true })
+    if kind != "Image" && kind != "File" && c.size <= c.text.len() {
+        out.push(Action { id: "clip-snippet", title: "Save as Snippet", icon: "snippet", keys: "Ctrl S" })
+    }
+    out.push(Action { id: "clip-delete", title: "Delete Entry", icon: "trash", keys: "Ctrl D", divider: true, danger: true })
+    out.push(Action { id: "clips-delete", title: "Delete All Entries", icon: "trash", keys: "Ctrl Alt D", danger: true })
+    out
+}
+
+pub fn snippet_actions(some: bool, pinned: bool) -> Vec<Action> {
+    let make = Action { id: "snippet-new", title: "Create Snippet", icon: "plus", keys: "Ctrl N" }
+    let bring = Action { id: "snippets-import", title: "Import Snippets", icon: "import", keys: "Ctrl Shift I" }
+    if !some {
+        return [make, bring]
+    }
+    make.divider = true
+    [
+        Action { id: "snippet-paste", title: "Paste", icon: "paste", keys: "↵" },
+        Action { id: "snippet-copy", title: "Copy to Clipboard", icon: "copy", keys: "Ctrl ↵" },
+        Action { id: "snippet-pin", title: if pinned { "Unpin Snippet" } else { "Pin Snippet" }, icon: "pin", keys: "Ctrl .", divider: true },
+        Action { id: "snippet-edit", title: "Edit Snippet", icon: "pencil", keys: "Ctrl E" },
+        Action { id: "snippet-copy-of", title: "Duplicate Snippet", icon: "copy" },
+        make,
+        bring,
+        Action { id: "snippet-export", title: "Export Snippet", icon: "export", keys: "Ctrl Alt Shift S" },
+        Action { id: "snippet-delete", title: "Delete Snippet", icon: "trash", keys: "Ctrl D", divider: true, danger: true },
+        Action { id: "snippets-delete", title: "Delete All Snippets", icon: "trash", keys: "Ctrl Alt D", danger: true }
+    ]
+}
+
+/// The keys that change what another key does; locks do not count.
+priv const HELD: u32 = bloodcast.wayland.CTRL | bloodcast.wayland.SHIFT | bloodcast.wayland.ALT | bloodcast.wayland.SUPER
+
+/// Whether the pressed keys are the ones written as `keys`.
+pub fn pressed(keys: str, sym: u32, mods: u32) -> bool {
+    if keys.is_empty() {
+        return false
+    }
+    let (want, key): (u32, u32) = (0, 0)
+    for word in keys.split(" ") {
+        match word {
+            "Ctrl" => want |= bloodcast.wayland.CTRL
+            "Shift" => want |= bloodcast.wayland.SHIFT
+            "Alt" => want |= bloodcast.wayland.ALT
+            "Super" => want |= bloodcast.wayland.SUPER
+            "↵" => key = 0xff0d
+            "↑" => key = 0xff52
+            "↓" => key = 0xff54
+            _ => key = word.byte(0).to_u32()
+        }
+    }
+    // Shift turns the comma into another sign.
+    let got = if sym == '<' { 44 } else if sym >= 'a' && sym <= 'z' { sym - 32 } else if sym == 0xff8d { 0xff0d } else { sym }
+    got == key && mods & HELD == want
+}

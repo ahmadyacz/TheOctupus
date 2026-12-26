@@ -1,0 +1,85 @@
+/// `bloodcast toggle` and friends: one letter to the copy that is already running.
+namespace bloodcast.sys
+
+pub bundle Files = { std.sys.Fs, std.sys.Net }
+pub bundle Sockets = { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, bloodcast.win32.Win, bloodcast.mac.Mac }
+
+/// The launcher and the notes, which are a program of their own, each have a socket.
+priv fn control_path(who: str) -> str needs { std.sys.Env } {
+    // The second is a folder of this person alone on macOS.
+    "${std.sys.Env.var("XDG_RUNTIME_DIR") ?? std.sys.Env.var("TMPDIR") ?? "/tmp"}/$who.sock"
+}
+
+/// A connected socket, which the caller closes with `close`.
+pub fn connect(path: str) -> Option<i32> needs { std.sys.Unix } {
+    try { .Some(std.os.into_raw(std.sys.Unix.connect(path)?)) } catch { _ => .None }
+}
+
+pub fn close(fd: i32) needs { std.sys.Net } {
+    std.sys.Net.close(std.os.from_raw(fd)) ?? ()
+}
+
+/// Whether a running copy took the command. `more` is what the command is about, if it needs that.
+pub fn control_send(who: str, command: u8, more: str) -> bool needs { Sockets } {
+    if std.os.target() is .Windows {
+        return bloodcast.win32.send_command(command)
+    }
+    let .Some(raw) = connect(control_path(who)) else { return false }
+    let fd = std.os.from_raw(raw)
+    let sent = try {
+        let said: Vec<u8> = [command]
+        for b in std.bytes.of_str(more) { said.push(b) }
+        std.sys.Net.send(fd, said)?
+        true
+    } catch { _ => false }
+    std.sys.Net.close(move fd) ?? ()
+    sent
+}
+
+pub enum Listening { Yes(i32), AlreadyRunning, Failed }
+
+pub fn control_listen(who: str) -> Listening needs { Sockets } {
+    if std.os.target() is .Windows {
+        // The panel's message queue listens; this only asks whether there is one.
+        return if bloodcast.win32.send_command(0) { .AlreadyRunning } else { .Yes(-1) }
+    }
+    let path = control_path(who)
+    if connect(path) is .Some(fd) {
+        close(fd)
+        return .AlreadyRunning
+    }
+    // A crash leaves the file behind.
+    std.sys.Fs.remove(path) ?? ()
+    try { .Yes(std.os.into_raw(std.sys.Unix.listen_with_mode(path, 8, 0o600)?)) } catch { _ => .Failed }
+}
+
+/// Somebody who wants to say something.
+pub fn control_accept(listener: i32) -> Option<i32> needs { std.sys.Unix } {
+    let fd = std.os.from_raw(listener)
+    let got: Option<i32> = try { .Some(std.os.into_raw(std.sys.Unix.accept(fd)?)) } catch { _ => .None }
+    let _ = std.os.into_raw(move fd)
+    got
+}
+
+/// Their letter and what follows it. Closes the connection.
+pub fn control_read(caller: i32) -> Option<(u8, str)> needs { std.sys.Net } {
+    let fd = std.os.from_raw(caller)
+    let said = std.bytes.Bytes.new()
+    let n = std.sys.Net.recv_upto(fd, mut said, 1024) ?? 0
+    std.sys.Net.close(move fd) ?? ()
+    if n == 0 {
+        return .None
+    }
+    let all = (move said).into_vec()
+    let rest: Vec<u8> = []
+    for i in 1..all.len() { rest.push(all[i]) }
+    .Some((all[0], std.text.from_utf8_lossy(rest)))
+}
+
+pub fn control_close(who: str, listener: i32) needs { Sockets } {
+    if std.os.target() is .Windows {
+        return
+    }
+    close(listener)
+    std.sys.Fs.remove(control_path(who)) ?? ()
+}

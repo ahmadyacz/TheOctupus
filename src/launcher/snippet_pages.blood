@@ -1,0 +1,502 @@
+/// The snippet screens: the list with its details, the form, and the questions a snippet asks.
+namespace bloodcast.launcher
+
+/// What the open form is for.
+pub enum Purpose {
+    /// The number of the snippet being changed, or none for a new one.
+    Write(Option<u64>)
+    /// Ask what a snippet needs before using it.
+    Fill { at: u64, paste: bool, names: Vec<str> }
+    Import
+    /// A quicklink, by its number, or a new one.
+    Link(Option<u64>)
+    /// Ask what a quicklink needs before opening it.
+    FillLink { at: u64, names: Vec<str> }
+    /// The words of a setting, or the alias or keys of an item.
+    Setting { what: str, id: str, tab: u64 }
+}
+
+pub enum Page {
+    Root
+    Snippets
+    Clips
+    /// The items of one section.
+    Section(str)
+    Programs
+    TrayMenu
+    Settings
+    Themes
+    Emoji
+    Files
+    /// A menu of Omarchy by its id; empty for the first one.
+    Omarchy(str)
+    Form { purpose: Purpose, from: u8 }
+}
+
+pub fn Launcher.show_root(mut l: Launcher) {
+    l.page = .Root
+    l.view.page = ""
+    l.view.hint = "Search The Octopus..."
+    l.view.detail = .None
+    l.view.form = .None
+    l.view.confirm = .None
+    l.view.menu = .None
+    l.view.prefs = .None
+    l.view.grid = false
+    l.emoji = []
+    l.files = bloodcast.files.Files.new()
+    l.hits = []
+    l.choose_from([])
+    l.search()
+}
+
+pub fn Launcher.show_snippets(mut l: Launcher) {
+    l.page = .Snippets
+    l.view.page = "Snippets"
+    l.view.hint = "Search snippets..."
+    l.view.form = .None
+    l.view.menu = .None
+    l.view.confirm = .None
+    l.view.field.set("")
+    let tags: Vec<str> = ["All Tags"]
+    for s in l.library.list {
+        for t in s.tags {
+            let known = false
+            for have in tags {
+                known = known || have == t
+            }
+            if !known {
+                tags.push(t.clone())
+            }
+        }
+    }
+    l.choose_from(if tags.len() > 1 { tags } else { [] })
+    l.search()
+}
+
+/// One step towards the main search.
+pub fn Launcher.back(mut l: Launcher) -> Act {
+    l.view.menu = .None
+    match l.page.clone() {
+        .Form { from, .. } if from == 'n' => l.show_snippets()
+        .Form { from, .. } if from == 'c' => l.show_clips()
+        .Form { purpose: .Setting { id, tab, .. }, .. } => {
+            l.show_settings()
+            l.turn_tab(tab)
+            l.pick_setting(id)
+        }
+        .Themes => return l.leave_themes()
+        .Omarchy(id) if !id.is_empty() => {
+            l.show_omarchy(bloodcast.omarchy.parent_of(id))
+            for i in 0..l.found.len() { if l.omarchy.list[l.found[i]].id == id { l.pick(i) } }
+        }
+        _ => {
+            l.view.field.set("")
+            l.show_root()
+        }
+    }
+    .Redraw
+}
+
+/// Pinned first, then what changed last.
+pub fn Launcher.search_snippets(mut l: Launcher, want: str) {
+    let order: Vec<(u64, u64, u64)> = []
+    for i in 0..l.library.list.len() {
+        let s = l.library.list[i].clone()
+        if l.choice > 0 {
+            let has = false
+            for t in s.tags {
+                has = has || t == l.choices[l.choice]
+            }
+            if !has {
+                continue
+            }
+        }
+        let score: u64 = if want.is_empty() { 1 } else {
+            let tags = false
+            for t in s.tags {
+                tags = tags || t.lower().starts_with(want)
+            }
+            let name = l.fits(s.name.lower(), want) * 4
+            if s.keyword.lower() == want { 5000 } else if name > 0 { name } else if tags || (!s.keyword.is_empty() && s.keyword.lower().starts_with(want)) { 1000 } else if s.text.lower().contains(want) { 100 } else { 0 }
+        }
+        if score > 0 {
+            order.push((if s.pinned { 0 } else { 1 }, 1_000_000 - score, u64.MAX - i))
+        }
+    }
+    order.sort_by_key(|o| (o.0, o.1, o.2))
+    for (group, _, back) in order {
+        let i = u64.MAX - back
+        let s = l.library.list[i].clone()
+        let heading = if group == 0 { "Pinned" } else { "Snippets" }
+        let same = !l.view.rows.is_empty() && l.last_heading() == heading
+        l.found.push(i)
+        l.view.rows.push(bloodcast.draw.Row { heading: if same { "" } else { heading }, icon: "quiet:snippet", title: s.name, kind: s.keyword })
+    }
+}
+
+/// Fill the right side for the selected snippet.
+pub fn Launcher.describe(mut l: Launcher) {
+    if l.view.selected >= l.found.len() {
+        l.view.detail = .Some(bloodcast.draw.Detail { text: "" })
+        return
+    }
+    let s = l.library.list[l.found[l.view.selected]].clone()
+    let facts: Vec<(str, str)> = [("Name", s.name), ("Content Type", "Text")]
+    if !s.keyword.is_empty() {
+        facts.push(("Keyword", s.keyword))
+    }
+    if !s.tags.is_empty() {
+        facts.push(("Tags", listed(s.tags)))
+    }
+    if s.modified > 0 {
+        facts.push(("Modified", l.said_date(s.modified)))
+    }
+    if s.created > 0 {
+        facts.push(("Created", l.said_date(s.created)))
+    }
+    l.view.detail = .Some(bloodcast.draw.Detail { text: s.text, facts })
+}
+
+pub fn Launcher.said_date(l: Launcher, seconds: u64) -> str {
+    let c = bloodcast.snippets.Context { now: seconds.to_i64() * 1_000_000_000, ahead: l.ahead }
+    bloodcast.snippets.fill("{datetime}", c).text
+}
+
+// ---- doing things
+
+/// Carry out an action on snippet `at`. `.None` for an action that is not about snippets.
+pub fn Launcher.snippet_act(mut l: Launcher, action: str, at: u64) -> Act {
+    match action {
+        "snippet-new" => {
+            l.write(.None, bloodcast.snippets.Snippet { name: "", text: "" })
+            return .Redraw
+        }
+        "snippets-import" => {
+            l.ask_import()
+            return .Redraw
+        }
+        _ => {}
+    }
+    if at >= l.library.list.len() {
+        return .None
+    }
+    let s = l.library.list[at].clone()
+    match action {
+        "snippet-paste" | "snippet-copy" => l.use_snippet(at, action == "snippet-paste")
+        "snippet-pin" => {
+            l.library.list[at].pinned = !s.pinned
+            l.refound(at)
+            .Save(if s.pinned { "Snippet Unpinned" } else { "Snippet Pinned" })
+        }
+        "snippet-edit" => {
+            l.write(.Some(at), s)
+            .Redraw
+        }
+        "snippet-copy-of" => {
+            s.name = "${s.name} Copy"
+            // Two snippets with one keyword could not both expand.
+            s.keyword = ""
+            l.write(.None, s)
+            .Redraw
+        }
+        "snippet-export" => .Export([s])
+        "snippet-delete" => {
+            l.confirm(action, "Delete Snippet", "Are you sure you want to delete \"${s.name}\"?", "Delete")
+            .Redraw
+        }
+        "snippets-delete" => {
+            l.confirm(action, "Delete All Snippets", "This deletes ${l.library.list.len()} snippets and cannot be undone.", "Delete All")
+            .Redraw
+        }
+        _ => .None
+    }
+}
+
+/// The person said yes.
+pub fn Launcher.confirmed(mut l: Launcher) -> Act {
+    let what = l.asked.clone()
+    l.view.confirm = .None
+    if what.starts_with("run:") {
+        return .Do { action: "run", id: what[4..what.len()].clone() }
+    }
+    if what.starts_with("set:") {
+        let p: Vec<str> = what.split(":")
+        l.set(p[1], p[2])
+        l.again()
+        return .SaveSettings
+    }
+    if what.starts_with("quit:") {
+        return .Quit { key: what[5..what.len()].clone(), how: .Ask }
+    }
+    if what.starts_with("link:") {
+        return l.delete_link(what[5..what.len()].clone())
+    }
+    if what == "omarchy-sure" {
+        return if l.view.selected < l.found.len() { l.use_omarchy(l.omarchy.list[l.found[l.view.selected]].id) } else { .Redraw }
+    }
+    if what == "clips-delete" {
+        return .DeleteClips
+    }
+    if what == "snippets-delete" {
+        l.library.list = []
+        l.search()
+        return .Save("Snippets Deleted")
+    }
+    if l.view.selected >= l.found.len() {
+        return .Redraw
+    }
+    let row = l.view.selected
+    let _ = l.library.list.remove(l.found[row]) ?? bloodcast.snippets.Snippet { name: "", text: "" }
+    l.search()
+    if row < l.found.len() {
+        l.pick(row)
+    } else if row > 0 {
+        l.pick(row - 1)
+    }
+    .Save("Snippet Deleted")
+}
+
+pub fn Launcher.confirm(mut l: Launcher, action: str, title: str, text: str, button: str) {
+    l.asked = action.clone()
+    l.view.confirm = .Some(bloodcast.draw.Confirm { title: title.clone(), text: text.clone(), button: button.clone() })
+}
+
+/// Sort again and select snippet `at`.
+priv fn Launcher.refound(mut l: Launcher, at: u64) {
+    l.search()
+    for row in 0..l.found.len() {
+        if l.found[row] == at {
+            l.pick(row)
+            return
+        }
+    }
+}
+
+/// Use the snippet with this name, asking first for what it needs.
+/// The text of a snippet that can be used without asking for anything.
+pub fn Launcher.expansion(l: Launcher, name: str) -> Option<str> {
+    for s in l.library.list {
+        if s.name == name { return if bloodcast.snippets.arguments(s.text, l.library.list).is_empty() { .Some(s.text.clone()) } else { .None } }
+    }
+    .None
+}
+
+pub fn Launcher.use_named(mut l: Launcher, name: str) -> Act {
+    for i in 0..l.library.list.len() {
+        if l.library.list[i].name == name { return l.use_snippet(i, true) }
+    }
+    .None
+}
+
+priv fn Launcher.use_snippet(mut l: Launcher, at: u64, paste: bool) -> Act {
+    let text = l.library.list[at].text.clone()
+    let asks = bloodcast.snippets.arguments(text, l.library.list)
+    if asks.is_empty() {
+        return .Use { text, answers: [], paste }
+    }
+    let names: Vec<str> = asks.map(|a| a.name.clone())
+    l.open_form(.Fill { at, paste, names }, ask_fields(asks), l.library.list[at].name.clone(), if paste { "Paste" } else { "Copy to Clipboard" })
+    .Redraw
+}
+
+/// A field for each thing that has to be asked.
+pub fn ask_fields(asks: Vec<bloodcast.snippets.Argument>) -> Vec<bloodcast.draw.FormField> {
+    let fields: Vec<bloodcast.draw.FormField> = []
+    for i in 0..asks.len() {
+        let a = asks[i].clone()
+        let f = bloodcast.edit.Field.new()
+        if !a.options.is_empty() {
+            f.set(if a.default.is_empty() { a.options[0].clone() } else { a.default.clone() })
+        }
+        fields.push(bloodcast.draw.FormField {
+            label: if a.name.is_empty() { "Argument" } else { a.name }
+            hint: a.default
+            field: f
+            options: a.options
+            x: 214
+            y: 97 + i.to_i32() * 75
+            w: 397
+        })
+    }
+    fields
+}
+
+pub fn Launcher.open_form(mut l: Launcher, purpose: Purpose, fields: Vec<bloodcast.draw.FormField>, title: str, button: str) {
+    let from = match l.page {
+        .Form { from, .. } => from
+        _ => l.letter()
+    }
+    l.page = .Form { purpose: purpose.clone(), from }
+    l.view.menu = .None
+    l.view.detail = .None
+    l.view.prefs = .None
+    l.choose_from([])
+    l.view.page = title.clone()
+    l.view.primary = button.clone()
+    l.view.form = .Some(bloodcast.draw.Form { fields: fields.clone() })
+}
+
+priv fn listed(tags: Vec<str>) -> str {
+    let out = ""
+    for t in tags {
+        out = if out.is_empty() { t.clone() } else { "$out, $t" }
+    }
+    out
+}
+
+pub fn line(text: str) -> bloodcast.edit.Field {
+    let f = bloodcast.edit.Field.new()
+    f.set(text)
+    f
+}
+
+/// The form for a new snippet or a changed one.
+pub fn Launcher.write(mut l: Launcher, at: Option<u64>, s: bloodcast.snippets.Snippet) {
+    let text = bloodcast.edit.Field.new()
+    text.lines = true
+    text.set(s.text)
+    let fields: Vec<bloodcast.draw.FormField> = [
+        bloodcast.draw.FormField { label: "Snippet", hint: "Hi {argument name=\"name\"},", field: text, x: 62, y: 97, w: 339, h: 300 },
+        bloodcast.draw.FormField { label: "Name", hint: "Snippet name", field: line(s.name), x: 426, y: 97, w: 340 },
+        bloodcast.draw.FormField { label: "Keyword", hint: "Optional, such as !hi", field: line(s.keyword), x: 426, y: 184, w: 340 },
+        bloodcast.draw.FormField { label: "Tags", hint: "Separated by commas", field: line(listed(s.tags)), x: 426, y: 272, w: 340 }
+    ]
+    l.open_form(.Write(at), fields, if at.is_some() { "Edit Snippet" } else { "Create Snippet" }, "Save Snippet")
+}
+
+priv fn Launcher.ask_import(mut l: Launcher) {
+    let fields: Vec<bloodcast.draw.FormField> = [bloodcast.draw.FormField { label: "File", hint: "~/Downloads/Snippets.json", field: bloodcast.edit.Field.new(), x: 214, y: 97, w: 397 }]
+    l.open_form(.Import, fields, "Import Snippets", "Import")
+}
+
+/// Ctrl+Enter in a form.
+pub fn Launcher.submit(mut l: Launcher) -> Act {
+    let .Some(f) = l.view.form.clone() else { return .None }
+    let .Form { purpose, .. } = l.page.clone() else { return .None }
+    match purpose {
+        .Link(at) => l.keep_link(at, f)
+        .FillLink { at, names } => {
+            let answers: Vec<(str, str)> = []
+            for i in 0..names.len() { answers.push((names[i].clone(), f.fields[i].field.text.clone())) }
+            .OpenLink { link: l.links.list[at].link.clone(), with: l.links.list[at].open_with.clone(), answers }
+        }
+        .Setting { what, id, tab } => l.keep_setting(what, id, tab, f)
+        .Import => {
+            let path = f.fields[0].field.text.trim().clone()
+            .Import(if path.is_empty() { f.fields[0].hint.clone() } else { path })
+        }
+        .Fill { at, paste, names } => {
+            let answers: Vec<(str, str)> = []
+            for i in 0..names.len() {
+                answers.push((names[i].clone(), f.fields[i].field.text.clone()))
+            }
+            .Use { text: l.library.list[at].text.clone(), answers, paste }
+        }
+        .Write(at) => l.keep(at, f)
+    }
+}
+
+/// Check the form and put the snippet into the library.
+priv fn Launcher.keep(mut l: Launcher, at: Option<u64>, form: bloodcast.draw.Form) -> Act {
+    let f = form.clone()
+    let (text, name, keyword) = (f.fields[0].field.text.clone(), f.fields[1].field.text.trim().clone(), f.fields[2].field.text.trim().clone())
+    f.fields[0].error = if text.trim().is_empty() { "Snippet cannot be empty" } else { "" }
+    f.fields[1].error = if name.is_empty() { "Name cannot be empty" } else { "" }
+    f.fields[2].error = if l.library.taken(keyword, at) { "Keyword is in use" } else { "" }
+    for i in 0..3u64 {
+        if !f.fields[i].error.is_empty() {
+            f.focus = i
+            l.view.form = .Some(f)
+            return .Redraw
+        }
+    }
+    let tags: Vec<str> = []
+    for t in f.fields[3].field.text.split(",") {
+        if !t.trim().is_empty() {
+            tags.push(t.trim().clone())
+        }
+    }
+    let s = bloodcast.snippets.Snippet { name, text, keyword, tags, created: l.now, modified: l.now }
+    let place = l.library.list.len()
+    if at is .Some(old) {
+        s.pinned = l.library.list[old].pinned
+        s.created = l.library.list[old].created
+        l.library.list[old] = s
+        place = old
+    } else {
+        l.library.list.push(s)
+    }
+    l.show_snippets()
+    l.refound(place)
+    .Save(if at.is_some() { "Snippet Updated" } else { "Snippet Created" })
+}
+
+// ---- keys in a form
+
+priv const TAB: u32 = 0xff09
+priv const BACK_TAB: u32 = 0xfe20
+
+pub fn Launcher.form_key(mut l: Launcher, sym: u32, mods: u32, typed: str) -> Act {
+    let .Some(f) = l.view.form.clone() else { return .None }
+    let held = mods & HELD
+    let n = f.fields.len()
+    if sym == ESCAPE {
+        return l.back()
+    }
+    if sym == RETURN || sym == KEYPAD_ENTER {
+        let small = match l.page {
+            .Form { purpose: .Write(_), .. } => false
+            _ => true
+        }
+        if held == bloodcast.wayland.CTRL || (held == 0 && small) {
+            return l.submit()
+        }
+    }
+    if sym == TAB || sym == BACK_TAB {
+        f.focus = if sym == BACK_TAB || held == bloodcast.wayland.SHIFT { (f.focus + n - 1) % n } else { (f.focus + 1) % n }
+        let to = f.focus
+        if !f.fields[to].field.lines {
+            f.fields[to].field.anchor = 0
+            f.fields[to].field.caret = f.fields[to].field.text.len()
+        }
+        l.view.form = .Some(f)
+        return .Redraw
+    }
+    // A form for keys writes down what is pressed.
+    if l.page.clone() is .Form { purpose: .Setting { what, .. }, .. } {
+        let name = if what == "hotkey" { hotkey_name(sym, mods) } else { "" }
+        if !name.is_empty() {
+            f.fields[0].field.set(name)
+            f.fields[0].error = ""
+            l.view.form = .Some(f)
+            return .Redraw
+        }
+    }
+    let at = f.focus
+    let options = f.fields[at].options.clone()
+    if !options.is_empty() {
+        if sym != UP && sym != DOWN && sym != LEFT && sym != RIGHT {
+            return .None
+        }
+        let next = sym == DOWN || sym == RIGHT
+        let now: u64 = 0
+        for i in 0..options.len() {
+            if options[i] == f.fields[at].field.text {
+                now = i
+            }
+        }
+        f.fields[at].field.set(options[if next { (now + 1) % options.len() } else { (now + options.len() - 1) % options.len() }])
+        l.view.form = .Some(f)
+        return .Redraw
+    }
+    let done = line_key(mut f.fields[at].field, sym, mods, typed)
+    f.fields[at].error = ""
+    l.view.form = .Some(f)
+    match done {
+        .Ignored => .None
+        .Changed | .Moved => .Redraw
+        .Copy(text) => .Copy(text.clone())
+        .Paste => .Paste
+    }
+}
