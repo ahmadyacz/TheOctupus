@@ -110,10 +110,102 @@ pub fn close_window(address: str) needs { Sockets } {
     let _ = hyprland("dispatch hl.dsp.window.close({ window = 'address:$address' })")
 }
 
-/// Let Hyprland blur what is behind the panel and press our hotkeys. A reload of its settings
-/// forgets both, so this is asked on every opening and does nothing where it is still known.
-/// Each hotkey is the keys, such as "Super Shift E", and the id of an item.
-pub fn dress_desktop(program: str, hotkeys: Vec<(str, str)>, moves: bool) needs { Sockets } {
+/// Convert `"Super Shift K"` into GNOME gsettings accelerator `"<Super><Shift>k"`.
+pub fn gnome_accel(keys: str) -> str {
+    let out = ""
+    for word in keys.split(" ") {
+        let w = word.trim()
+        if w.is_empty() { continue }
+        let low = w.lower()
+        let part = match low {
+            "ctrl" | "control" => "<Primary>"
+            "alt" => "<Alt>"
+            "shift" => "<Shift>"
+            "super" | "meta" | "win" => "<Super>"
+            "space" => "space"
+            "enter" | "return" => "Return"
+            "esc" | "escape" => "Escape"
+            "tab" => "Tab"
+            "backspace" => "BackSpace"
+            "up" => "Up"
+            "down" => "Down"
+            "left" => "Left"
+            "right" => "Right"
+            _ => if low.len() == 1 { low } else { w.clone() }
+        }
+        out = "$out$part"
+    }
+    out
+}
+
+priv fn run_gsettings(args: Vec<str>) -> str needs { std.sys.Process } {
+    let c = std.sys.command("gsettings")
+    c.args = args.clone()
+    c.stderr = .Null
+    match (try std.sys.Process.run_status(c)).ok() {
+        .Some(out) => out.stdout.trim().clone()
+        .None => ""
+    }
+}
+
+/// Sync custom per-command hotkeys into GNOME custom keybindings under our own namespace,
+/// preserving any existing user bindings (such as the launcher toggle shortcut).
+priv fn dress_gnome_hotkeys(program: str, hotkeys: Vec<(str, str)>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let desktop = (std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "").upper()
+    if !desktop.contains("GNOME") {
+        return
+    }
+    let sig = ""
+    for (keys, id) in hotkeys { sig = "$sig$keys=$id\n" }
+    let stamp = "${state_dir()}/the-octopus/gnome-hotkeys"
+    if (std.sys.Fs.read_text(stamp) ?? "") == sig {
+        return
+    }
+    let raw = run_gsettings(["get", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings"])
+    if raw.is_empty() {
+        return
+    }
+    let keep: Vec<str> = []
+    let cleaned = raw.replace("@as", "").replace("[", "").replace("]", "")
+    for piece in cleaned.split(",") {
+        let p = piece.trim().replace("'", "")
+        if !p.is_empty() && !p.contains("/the-octopus-hk-") {
+            keep.push(p)
+        }
+    }
+    let idx: u64 = 0
+    for (keys, id) in hotkeys {
+        if keys.trim().is_empty() || id.contains("'") || id.contains("\"") || id.contains("\n") {
+            continue
+        }
+        let accel = gnome_accel(keys)
+        if accel.is_empty() { continue }
+        let slot = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/the-octopus-hk-$idx/"
+        let schema = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$slot"
+        let _ = run_gsettings(["set", schema.clone(), "name", "The Octopus: $id"])
+        let _ = run_gsettings(["set", schema.clone(), "command", "$program run $id"])
+        let _ = run_gsettings(["set", schema, "binding", accel])
+        keep.push(slot)
+        idx += 1
+    }
+    let list_val = "["
+    for i in 0..keep.len() {
+        if i > 0 { list_val = "$list_val, " }
+        list_val = "$list_val'${keep[i]}'"
+    }
+    list_val = "$list_val]"
+    let _ = run_gsettings(["set", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings", list_val])
+    std.sys.Fs.make_dir_all("${state_dir()}/the-octopus") ?? ()
+    std.sys.Fs.write(stamp, std.bytes.of_str(sig)) ?? ()
+}
+
+/// Let Hyprland blur what is behind the panel and press our hotkeys, or register custom hotkeys
+/// on GNOME via gsettings. Each hotkey is the keys, such as "Super Shift E", and the id of an item.
+pub fn dress_desktop(program: str, hotkeys: Vec<(str, str)>, moves: bool) needs { Sockets, std.sys.Fs, std.sys.Process } {
+    if !is_hyprland() {
+        dress_gnome_hotkeys(program, hotkeys)
+        return
+    }
     let binds = ""
     let known = ""
     for (keys, id) in hotkeys {

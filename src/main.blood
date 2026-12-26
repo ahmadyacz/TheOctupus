@@ -1,13 +1,13 @@
 /// The command line and the event loop.
 namespace bloodcast
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 
 priv const HELP: str = "the-octopus: a fast native launcher
 
   the-octopus          start and stay hidden
   the-octopus toggle   open or close it, starting it if needed
-  the-octopus toggle clipboard|projects|snippets|windows|layouts|killer|ports|tray|
+  the-octopus toggle clipboard|t3code|projects|snippets|windows|layouts|killer|ports|tray|
                      files|everything|emoji|quicklinks|themes|omarchy|settings
                        the same for one of its pages
   the-octopus run ID   do what Enter does on an item, such as run processes
@@ -37,6 +37,7 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, 
                 let letter: u8 = match page {
                     "" => word.byte(0)
                     "clipboard" => 'c'
+                    "t3code" | "t3" => '3'
                     "projects" => 'r'
                     "snippets" => 'n'
                     "windows" => 'w'
@@ -792,6 +793,11 @@ priv fn App.turn_to(mut a: App, page: u8) needs { Host } {
         'k' => a.launcher.show_themes()
         'b' => a.launcher.show_section(bloodcast.sources.NOTES, "Search notes...")
         'm' => a.launcher.show_omarchy("")
+        '3' => {
+            a.launcher.home_dir = bloodcast.sys.home()
+            a.launcher.t3_projects = bloodcast.sources.load_t3code()
+            a.launcher.show_t3code("")
+        }
         'e' => {
             a.launcher.often = a.usage.best("emoji:", seconds(), hour(), 16)
             a.launcher.show_emoji()
@@ -941,6 +947,38 @@ priv fn App.act(mut a: App, act: bloodcast.launcher.Act) needs { Host } {
             a.hide()
             launch(["xdg-open", link.clone()])
         }
+        .T3OpenProject(path) => {
+            a.launcher.clear()
+            a.hide()
+            launch(["t3", "app", path.clone()])
+        }
+        .T3NewProject { path, title } => {
+            let expanded = expand_tilde(path)
+            a.launcher.clear()
+            a.hide()
+            let cmd = if title.is_empty() {
+                "t3 project add \"$1\" >/dev/null 2>&1; t3 app \"$1\" || t3code \"$1\""
+            } else {
+                "t3 project add --title \"$2\" \"$1\" >/dev/null 2>&1; t3 app \"$1\" || t3code \"$1\""
+            }
+            launch(["bash", "-c", cmd, "_", expanded, title.clone()])
+        }
+        .T3StartThread { path, title, message } => {
+            a.launcher.clear()
+            a.hide()
+            if message.is_empty() {
+                launch(["t3", "app", path.clone()])
+            } else if title.is_empty() {
+                launch(["bash", "-c", "t3 thread start --generate-title \"$1\" \"$2\" >/dev/null 2>&1; t3 app \"$1\"", "_", path.clone(), message.clone()])
+            } else {
+                launch(["bash", "-c", "t3 thread start --title \"$2\" \"$1\" \"$3\" >/dev/null 2>&1; t3 app \"$1\"", "_", path.clone(), title.clone(), message.clone()])
+            }
+        }
+        .T3ContinueThread { path, thread_id, message } => {
+            a.launcher.clear()
+            a.hide()
+            launch(["bash", "-c", "t3 thread send \"$1\" \"$2\" >/dev/null 2>&1; t3 app \"$3\"", "_", thread_id.clone(), message.clone(), path.clone()])
+        }
     }
 }
 
@@ -1019,6 +1057,7 @@ priv fn folder_of(path: str) -> str needs { std.sys.Fs } {
 priv fn page_of(id: str) -> u8 {
     match id {
         "clipboard" => 'c'
+        "t3code" => '3'
         "projects" => 'r'
         "windows" => 'w'
         "layouts" => 'a'
@@ -1122,9 +1161,28 @@ priv fn App.run(mut a: App, item: bloodcast.sources.Item) needs { Host } {
     a.usage.add(item.id, seconds(), hour())
     if item.id == "quit" {
         a.quit = true
+    } else if std.os.target() is .Linux && (item.id == "system:play" || item.id == "system:next-track" || item.id == "system:previous-track") && (a.launcher.settings.commands.get(item.id[7..item.id.len()].clone()) ?? "").is_empty() {
+        let mpris = match item.id {
+            "system:play" => "PlayPause"
+            "system:next-track" => "Next"
+            _ => "Previous"
+        }
+        if !bloodcast.sys.media_control(mut a.bus, mpris) && !item.run.is_empty() {
+            launch(item.run.clone())
+        }
     } else if !item.run.is_empty() {
         launch(item.run.map(|w| w.replace("{query}", query)))
     }
+}
+
+priv fn expand_tilde(path: str) -> str needs { std.sys.Env } {
+    if path == "~" {
+        return bloodcast.sys.home()
+    }
+    if path.starts_with("~/") {
+        return "${bloodcast.sys.home()}${path[1..path.len()]}"
+    }
+    path.clone()
 }
 
 priv fn App.switch_to(mut a: App, address: str) needs { Host } {
@@ -1277,6 +1335,7 @@ priv fn App.use_snippet(mut a: App, text: str, answers: Vec<(str, str)>, paste: 
         seed: random()
         answers: answers.clone()
         others: a.launcher.library.list.clone()
+        browser_tab: if text.contains("browser-tab") { bloodcast.sys.browser_tab(mut a.bus) } else { "" }
     }
     let done = bloodcast.snippets.fill(text, c)
     let over = a.open
@@ -1308,6 +1367,7 @@ priv fn App.open_link(mut a: App, link: str, with: str, answers: Vec<(str, str)>
         ahead: a.launcher.ahead
         seed: random()
         answers: answers.clone()
+        browser_tab: if link.contains("browser-tab") { bloodcast.sys.browser_tab(mut a.bus) } else { "" }
     }
     let to = bloodcast.quicklinks.finished(link, c, bloodcast.sys.home())
     a.launcher.clear()

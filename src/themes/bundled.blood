@@ -2,7 +2,8 @@
 /// `Colors`.
 namespace bloodcast.themes
 
-priv const BUNDLED: str = "Octopus Dark|The Octopus|dark|1a1a1a 1a1a1a f2f2f3 ffffff ffffff ff6363 f88d4e ffc531 59d499 56c2ff cf2f98 ff6cd2 b3202f
+priv const BUNDLED: str = "Manga Ink|The Octopus|dark|090909 121212 f7f7f7 ffffff ffffff e5e5e5 d4d4d4 c4c4c4 b5b5b5 a3a3a3 d4d4d4 e5e5e5 ffffff
+Octopus Dark|The Octopus|dark|1a1a1a 1a1a1a f2f2f3 ffffff ffffff ff6363 f88d4e ffc531 59d499 56c2ff cf2f98 ff6cd2 b3202f
 Octopus Light|The Octopus|light|f7f7f7 f7f7f7 1b1b1c 000000 000000 c81e2e c25a00 a47300 0f8a4d 1463c4 7a3cc2 b32b8c b3202f
 Piercing Blood|The Octopus|dark|0b0809 1d0509 f6eaea ff2a46 ff2a46 ff4d5e ff8a4d ffc36b 6fd6a0 7fb4e6 b98be0 ff6f9f c4122f
 Convergence|The Octopus|dark|050506 0a0a0c e9e6e6 c4122f c4122f e5384a e0884e d9b45b 6cc497 74a9d8 a585cf e0709a 8f0d22

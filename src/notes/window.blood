@@ -73,8 +73,8 @@ pub fn serve(which: str) -> u8 needs { Desktop } {
             return 1
         }
     }
-    if !(std.os.target() is .Linux) || window.panel_x.on() {
-        std.sys.Stdio.eprintln("the-octopus: the notes window needs a Wayland desktop with layers")
+    if !(std.os.target() is .Linux) {
+        std.sys.Stdio.eprintln("the-octopus: the notes window is currently supported on Linux")
         return 1
     }
     let l = bloodcast.launcher.Launcher.new()

@@ -422,3 +422,66 @@ pub fn Bus.answer(mut b: Bus, n: u32, until: u64) -> Value needs { BusNeeds } {
     }
     .Nothing
 }
+
+/// Send an MPRIS2 media command (`PlayPause`, `Next`, `Previous`) directly over session D-Bus
+/// without needing `playerctl`. Returns `true` if at least one active media player was messaged.
+pub fn media_control(mut bus: Bus, action: str) -> bool needs { BusNeeds } {
+    let until = std.sys.Clock.now() + 400_000_000
+    let call = bus.ask("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames", "", [])
+    let names = bus.answer(call, until).at(0).list()
+    let players: Vec<str> = []
+    for n in names {
+        let s = n.text()
+        if s.starts_with("org.mpris.MediaPlayer2.") {
+            players.push(s)
+        }
+    }
+    if players.is_empty() {
+        return false
+    }
+    // Prefer a currently Playing player; otherwise send to the first registered player.
+    let chosen = players[0].clone()
+    let checks: Vec<(str, u32)> = []
+    for p in players {
+        let id = bus.ask(p, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "Get", "ss", [.S("org.mpris.MediaPlayer2.Player"), .S("PlaybackStatus")])
+        checks.push((p.clone(), id))
+    }
+    let check_until = std.sys.Clock.now() + 250_000_000
+    for (p, id) in checks {
+        if bus.answer(id, check_until).at(0).text() == "Playing" {
+            chosen = p.clone()
+            break
+        }
+    }
+    let send = bus.ask(chosen, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", action, "", [])
+    let _ = bus.answer(send, std.sys.Clock.now() + 250_000_000)
+    true
+}
+
+/// Best-effort active browser tab URL or title from running browser MPRIS2 metadata on Linux.
+pub fn browser_tab(mut bus: Bus) -> str needs { BusNeeds } {
+    let until = std.sys.Clock.now() + 300_000_000
+    let call = bus.ask("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames", "", [])
+    let names = bus.answer(call, until).at(0).list()
+    let checks: Vec<u32> = []
+    for n in names {
+        let s = n.text()
+        let low = s.lower()
+        if s.starts_with("org.mpris.MediaPlayer2.") && (low.contains("firefox") || low.contains("chrom") || low.contains("brave") || low.contains("zen") || low.contains("edge") || low.contains("opera") || low.contains("vivaldi")) {
+            checks.push(bus.ask(s, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "Get", "ss", [.S("org.mpris.MediaPlayer2.Player"), .S("Metadata")]))
+        }
+    }
+    let meta_until = std.sys.Clock.now() + 250_000_000
+    for id in checks {
+        let meta = bus.answer(id, meta_until).at(0)
+        let url = meta.get("xesam:url").text()
+        if !url.is_empty() {
+            return url
+        }
+        let title = meta.get("xesam:title").text()
+        if !title.is_empty() {
+            return title
+        }
+    }
+    ""
+}

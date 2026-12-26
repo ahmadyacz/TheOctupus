@@ -14,6 +14,9 @@ pub enum Purpose {
     FillLink { at: u64, names: Vec<str> }
     /// The words of a setting, or the alias or keys of an item.
     Setting { what: str, id: str, tab: u64 }
+    T3NewProject
+    T3NewThread { path: str, project_id: str }
+    T3SendThread { path: str, project_id: str, thread_id: str }
 }
 
 pub enum Page {
@@ -30,6 +33,8 @@ pub enum Page {
     Files
     /// A menu of Omarchy by its id; empty for the first one.
     Omarchy(str)
+    /// T3 Code extension: empty for projects list, or a project id for its conversations.
+    T3Code(str)
     Form { purpose: Purpose, from: u8 }
 }
 
@@ -85,6 +90,10 @@ pub fn Launcher.back(mut l: Launcher) -> Act {
             l.turn_tab(tab)
             l.pick_setting(id)
         }
+        .Form { purpose: .T3NewProject, .. } => l.show_t3code("")
+        .Form { purpose: .T3NewThread { project_id, .. }, .. } => l.show_t3code(project_id)
+        .Form { purpose: .T3SendThread { project_id, .. }, .. } => l.show_t3code(project_id)
+        .T3Code(project_id) if !project_id.is_empty() => l.show_t3code("")
         .Themes => return l.leave_themes()
         .Omarchy(id) if !id.is_empty() => {
             l.show_omarchy(bloodcast.omarchy.parent_of(id))
@@ -382,6 +391,9 @@ pub fn Launcher.submit(mut l: Launcher) -> Act {
             .OpenLink { link: l.links.list[at].link.clone(), with: l.links.list[at].open_with.clone(), answers }
         }
         .Setting { what, id, tab } => l.keep_setting(what, id, tab, f)
+        .T3NewProject => l.submit_t3_new_project(f)
+        .T3NewThread { path, .. } => l.submit_t3_new_thread(path, f)
+        .T3SendThread { path, thread_id, .. } => l.submit_t3_send_thread(path, thread_id, f)
         .Import => {
             let path = f.fields[0].field.text.trim().clone()
             .Import(if path.is_empty() { f.fields[0].hint.clone() } else { path })

@@ -232,6 +232,7 @@ pub fn Launcher.letter(l: Launcher) -> u8 {
         .Emoji => 'e'
         .Files => if l.everything_mode { 'v' } else { 'f' }
         .Omarchy(_) => 'm'
+        .T3Code(_) => '3'
         _ => 't'
     }
 }

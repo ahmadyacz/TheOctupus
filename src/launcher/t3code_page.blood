@@ -1,0 +1,250 @@
+/// T3 Code extension pages: browse all T3 Code projects, inspect & open previous conversations,
+/// start a new conversation, or open/add a new project directly inside T3 Code.
+namespace bloodcast.launcher
+
+/// Synthetic row indices stored in `l.found` while `.T3Code(...)` is open.
+priv const T3_NEW_PROJECT: u64 = 1_000_000
+priv const T3_NEW_THREAD: u64 = 1_000_001
+priv const T3_OPEN_PROJECT: u64 = 1_000_002
+
+pub fn Launcher.show_t3code(mut l: Launcher, project_id: str) {
+    l.page = .T3Code(project_id.clone())
+    l.view.detail = .None
+    l.view.form = .None
+    l.view.confirm = .None
+    l.view.menu = .None
+    l.view.prefs = .None
+    l.view.grid = false
+    l.view.field.set("")
+    l.choose_from([])
+    if project_id.is_empty() {
+        l.view.page = "T3 Code"
+        l.view.hint = "Search T3 Code projects..."
+    } else {
+        let name = match l.t3_project(project_id) {
+            .Some(p) => p.title.clone()
+            .None => "Project"
+        }
+        l.view.page = "T3 Code · $name"
+        l.view.hint = "Search conversations in $name..."
+    }
+    l.search()
+}
+
+priv fn Launcher.t3_project(l: Launcher, id: str) -> Option<bloodcast.sources.T3Project> {
+    for p in l.t3_projects {
+        if p.id == id {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+priv fn pretty_home(path: str, home: str) -> str {
+    if !home.is_empty() && path.starts_with("$home/") {
+        "~${path[home.len()..path.len()]}"
+    } else {
+        path.clone()
+    }
+}
+
+pub fn Launcher.search_t3code(mut l: Launcher, project_id: str, want: str) {
+    if project_id.is_empty() {
+        // Top-level T3 Code page: "+ New Project" + all T3 Code projects.
+        if want.is_empty() || fit("open new project add folder", want) > 0 {
+            l.found.push(T3_NEW_PROJECT)
+            l.view.rows.push(bloodcast.draw.Row {
+                heading: "Actions"
+                icon: "glyph:plus:command"
+                title: "Open New Project in T3 Code"
+                subtitle: "Add or open any folder in T3 Code"
+                kind: "Action"
+            })
+        }
+        let first_proj = true
+        for i in 0..l.t3_projects.len() {
+            let p = l.t3_projects[i].clone()
+            let shown = pretty_home(p.path, l.home_dir)
+            if !want.is_empty() && l.fits("${p.title} $shown".lower(), want) == 0 {
+                continue
+            }
+            let n = p.threads.len()
+            let kind = if n == 0 { "Project" } else if n == 1 { "1 conversation" } else { "$n conversations" }
+            l.found.push(i)
+            l.view.rows.push(bloodcast.draw.Row {
+                heading: if first_proj { "Projects" } else { "" }
+                icon: "t3code"
+                title: p.title
+                subtitle: shown
+                kind
+            })
+            first_proj = false
+        }
+        return
+    }
+    // Project Conversations sub-page.
+    let .Some(p) = l.t3_project(project_id) else { return }
+    let shown = pretty_home(p.path, l.home_dir)
+    let first_act = true
+    if want.is_empty() || fit("new conversation start thread chat", want) > 0 {
+        l.found.push(T3_NEW_THREAD)
+        l.view.rows.push(bloodcast.draw.Row {
+            heading: "Actions"
+            icon: "glyph:plus:command"
+            title: "New Conversation"
+            subtitle: "Start a new conversation in ${p.title}"
+            kind: "Action"
+        })
+        first_act = false
+    }
+    if want.is_empty() || fit("open project t3 code workspace", want) > 0 {
+        l.found.push(T3_OPEN_PROJECT)
+        l.view.rows.push(bloodcast.draw.Row {
+            heading: if first_act { "Actions" } else { "" }
+            icon: "glyph:open"
+            title: "Open ${p.title} in T3 Code"
+            subtitle: shown
+            kind: "Project"
+        })
+    }
+    let first_thread = true
+    for i in 0..p.threads.len() {
+        let th = p.threads[i].clone()
+        if !want.is_empty() && l.fits("${th.title} ${th.provider}".lower(), want) == 0 {
+            continue
+        }
+        let date = bloodcast.sources.short_iso(th.updated)
+        let sub = if th.provider.is_empty() { date } else if date.is_empty() { th.provider } else { "${th.provider} · $date" }
+        l.found.push(i)
+        l.view.rows.push(bloodcast.draw.Row {
+            heading: if first_thread { "Previous Conversations" } else { "" }
+            icon: "quiet:command"
+            title: th.title
+            subtitle: sub
+            kind: "Conversation"
+        })
+        first_thread = false
+    }
+}
+
+pub fn Launcher.t3code_actions(l: Launcher, project_id: str) -> Vec<Action> {
+    if l.view.selected >= l.found.len() {
+        return []
+    }
+    let key = l.found[l.view.selected]
+    if key == T3_NEW_PROJECT {
+        return [Action { id: "t3-new-project", title: "Open New Project", icon: "plus", keys: "↵" }]
+    }
+    if key == T3_NEW_THREAD {
+        return [Action { id: "t3-new-thread", title: "New Conversation", icon: "plus", keys: "↵" }]
+    }
+    if key == T3_OPEN_PROJECT {
+        return [Action { id: "t3-open-project", title: "Open in T3 Code", icon: "open", keys: "↵" }]
+    }
+    if project_id.is_empty() {
+        return [
+            Action { id: "t3-browse-project", title: "Open Conversations", icon: "folder", keys: "↵" },
+            Action { id: "t3-open-project", title: "Open Project in T3 Code", icon: "open", keys: "Ctrl ↵" },
+            Action { id: "t3-new-thread", title: "New Conversation", icon: "plus", keys: "Ctrl N", divider: true },
+            Action { id: "t3-copy-path", title: "Copy Project Path", icon: "copy", keys: "Ctrl Shift C" }
+        ]
+    }
+    [
+        Action { id: "t3-open-thread", title: "Open in T3 Code", icon: "open", keys: "↵" },
+        Action { id: "t3-send-thread", title: "Send Message to Conversation", icon: "pencil", keys: "Ctrl ↵", divider: true },
+        Action { id: "t3-copy-thread", title: "Copy Conversation ID", icon: "copy", keys: "Ctrl Shift C" }
+    ]
+}
+
+pub fn Launcher.t3code_act(mut l: Launcher, project_id: str, action: str) -> Act {
+    if l.view.selected >= l.found.len() {
+        return .None
+    }
+    let key = l.found[l.view.selected]
+    if action == "t3-new-project" {
+        let fields: Vec<bloodcast.draw.FormField> = [
+            bloodcast.draw.FormField { label: "Folder Path", hint: "~/Desktop/MyProject", field: line(""), x: 214, y: 97, w: 397 },
+            bloodcast.draw.FormField { label: "Title (optional)", hint: "Project name", field: line(""), x: 214, y: 172, w: 397 }
+        ]
+        l.open_form(.T3NewProject, fields, "Open New Project in T3 Code", "Open Project")
+        return .Redraw
+    }
+    if project_id.is_empty() {
+        if key >= l.t3_projects.len() { return .None }
+        let p = l.t3_projects[key].clone()
+        return match action {
+            "t3-browse-project" => {
+                l.show_t3code(p.id)
+                .Redraw
+            }
+            "t3-open-project" => .T3OpenProject(p.path)
+            "t3-new-thread" => {
+                l.open_t3_new_thread(p)
+                .Redraw
+            }
+            "t3-copy-path" => .Say(p.path)
+            _ => .None
+        }
+    }
+    let .Some(p) = l.t3_project(project_id) else { return .None }
+    match action {
+        "t3-new-thread" => {
+            l.open_t3_new_thread(p)
+            .Redraw
+        }
+        "t3-open-project" => .T3OpenProject(p.path)
+        "t3-open-thread" => .T3OpenProject(p.path)
+        "t3-send-thread" => {
+            if key >= p.threads.len() { return .None }
+            let th = p.threads[key].clone()
+            let fields: Vec<bloodcast.draw.FormField> = [
+                bloodcast.draw.FormField { label: "Message", hint: "Continue \"${th.title}\"...", field: line(""), x: 214, y: 97, w: 397 }
+            ]
+            l.open_form(.T3SendThread { path: p.path, project_id: p.id, thread_id: th.id }, fields, "Continue Conversation", "Send & Open")
+            .Redraw
+        }
+        "t3-copy-thread" => {
+            if key < p.threads.len() { .Say(p.threads[key].id.clone()) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn Launcher.open_t3_new_thread(mut l: Launcher, p: bloodcast.sources.T3Project) {
+    let fields: Vec<bloodcast.draw.FormField> = [
+        bloodcast.draw.FormField { label: "Prompt (leave empty to just open)", hint: "Ask T3 Code anything...", field: line(""), x: 214, y: 97, w: 397 },
+        bloodcast.draw.FormField { label: "Title (optional)", hint: "Auto-generated from prompt", field: line(""), x: 214, y: 172, w: 397 }
+    ]
+    l.open_form(.T3NewThread { path: p.path.clone(), project_id: p.id.clone() }, fields, "New Conversation · ${p.title}", "Start in T3 Code")
+}
+
+pub fn Launcher.submit_t3_new_project(mut l: Launcher, form: bloodcast.draw.Form) -> Act {
+    let f = form.clone()
+    let path = f.fields[0].field.text.trim().clone()
+    let title = f.fields[1].field.text.trim().clone()
+    if path.is_empty() {
+        f.fields[0].error = "Folder path cannot be empty"
+        f.focus = 0
+        l.view.form = .Some(f)
+        return .Redraw
+    }
+    .T3NewProject { path, title }
+}
+
+pub fn Launcher.submit_t3_new_thread(mut l: Launcher, path: str, form: bloodcast.draw.Form) -> Act {
+    let message = form.fields[0].field.text.trim().clone()
+    let title = form.fields[1].field.text.trim().clone()
+    .T3StartThread { path: path.clone(), title, message }
+}
+
+pub fn Launcher.submit_t3_send_thread(mut l: Launcher, path: str, thread_id: str, form: bloodcast.draw.Form) -> Act {
+    let f = form.clone()
+    let message = f.fields[0].field.text.trim().clone()
+    if message.is_empty() {
+        f.fields[0].error = "Message cannot be empty"
+        f.focus = 0
+        l.view.form = .Some(f)
+        return .Redraw
+    }
+    .T3ContinueThread { path: path.clone(), thread_id: thread_id.clone(), message }
+}

@@ -1,0 +1,158 @@
+/// T3 Code extension source: reads projects and top-level conversations from T3 Code's local
+/// SQLite database (`~/.t3/userdata/statev2.sqlite`) safely via read-only sqlite3 queries.
+namespace bloodcast.sources
+
+pub struct T3Thread {
+    pub id: str
+    pub project_id: str
+    pub title: str
+    pub provider: str
+    pub updated: str
+}
+
+pub struct T3Project {
+    pub id: str
+    pub title: str
+    pub path: str
+    pub updated: str
+    pub threads: Vec<T3Thread> = []
+}
+
+priv fn t3_db_path() -> str needs { Disk } {
+    let custom = std.sys.Env.var("T3CODE_HOME") ?? ""
+    if !custom.is_empty() {
+        return "$custom/userdata/statev2.sqlite"
+    }
+    "${bloodcast.sys.home()}/.t3/userdata/statev2.sqlite"
+}
+
+priv fn run_sqlite(db: str, sql: str) -> str needs { std.sys.Process } {
+    let c = std.sys.command("sqlite3")
+    c.args = ["-readonly", "-separator", "\t", db.clone(), sql.clone()]
+    c.stderr = .Null
+    match (try std.sys.Process.run_status(c)).ok() {
+        .Some(out) => out.stdout
+        .None => ""
+    }
+}
+
+/// Parse tab-separated `project_id\ttitle\tworkspace_root\tupdated_at` rows.
+pub fn parse_t3_projects(raw: str) -> Vec<T3Project> {
+    let out: Vec<T3Project> = []
+    for line in raw.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let cols: Vec<str> = trimmed.split("\t")
+        if cols.len() < 4 {
+            continue
+        }
+        let id = cols[0].clone()
+        let title = cols[1].clone()
+        let path = cols[2].clone()
+        let updated = cols[3].clone()
+        if id.is_empty() || path.is_empty() {
+            continue
+        }
+        let shown = if title.is_empty() {
+            let parts: Vec<str> = path.split("/")
+            parts[parts.len() - 1].clone()
+        } else {
+            title
+        }
+        out.push(T3Project { id, title: shown, path, updated })
+    }
+    out
+}
+
+/// Parse tab-separated `thread_id\tproject_id\ttitle\tprovider\tupdated_at` rows and attach them
+/// to their matching projects.
+pub fn attach_t3_threads(mut projects: Vec<T3Project>, raw: str) {
+    for line in raw.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let cols: Vec<str> = trimmed.split("\t")
+        if cols.len() < 5 {
+            continue
+        }
+        let tid = cols[0].clone()
+        let pid = cols[1].clone()
+        let title = cols[2].clone()
+        let provider = cols[3].clone()
+        let updated = cols[4].clone()
+        if tid.is_empty() || pid.is_empty() {
+            continue
+        }
+        let clean_title = if title.is_empty() { "Untitled conversation" } else { title }
+        for i in 0..projects.len() {
+            if projects[i].id == pid {
+                projects[i].threads.push(T3Thread { id: tid.clone(), project_id: pid.clone(), title: clean_title.clone(), provider: provider.clone(), updated: updated.clone() })
+                if updated > projects[i].updated {
+                    projects[i].updated = updated.clone()
+                }
+                break
+            }
+        }
+    }
+}
+
+/// Read all active T3 Code projects and their top-level conversations, most recently active first.
+pub fn load_t3code() -> Vec<T3Project> needs { Disk, std.sys.Process } {
+    let db = t3_db_path()
+    if !(std.sys.Fs.exists(db) ?? false) {
+        return []
+    }
+    let proj_sql = "SELECT project_id, COALESCE(title, ''), COALESCE(workspace_root, ''), COALESCE(updated_at, '') FROM projection_projects WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY updated_at DESC;"
+    let thread_sql = "SELECT thread_id, project_id, COALESCE(title, ''), COALESCE(default_provider, ''), COALESCE(updated_at, '') FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL AND thread_id NOT LIKE 'thread:subagent:%' AND thread_id NOT LIKE 'thread:delegated-task:%' ORDER BY updated_at DESC LIMIT 200;"
+    let projects = parse_t3_projects(run_sqlite(db, proj_sql))
+    attach_t3_threads(mut projects, run_sqlite(db, thread_sql))
+    // Sort by newest activity descending (ISO-8601 timestamps sort lexicographically).
+    let n = projects.len()
+    for i in 0..n {
+        let best = i
+        for j in i + 1..n {
+            if projects[j].updated > projects[best].updated {
+                best = j
+            }
+        }
+        if best != i {
+            let tmp = projects[i].clone()
+            projects[i] = projects[best].clone()
+            projects[best] = tmp
+        }
+    }
+    projects
+}
+
+/// Also surface T3 Code projects inside `Search Recent Projects`.
+pub fn t3code_project_items() -> Vec<Item> needs { Disk, std.sys.Process } {
+    let home = bloodcast.sys.home()
+    let out: Vec<Item> = []
+    for p in load_t3code() {
+        let shown = if !home.is_empty() && p.path.starts_with("$home/") { "~${p.path[home.len()..p.path.len()]}" } else { p.path.clone() }
+        out.push(Item {
+            id: "project:t3:${p.id}"
+            title: p.title.clone()
+            subtitle: shown
+            kind: "T3 Code Project"
+            section: PROJECTS
+            verb: "Open in T3 Code"
+            icon: "t3code"
+            path: p.path.clone()
+            words: "t3 three tree code project ${p.path}"
+            run: ["t3", "app", p.path.clone()]
+        })
+    }
+    out
+}
+
+/// Format an ISO-8601 timestamp (`2026-12-26T13:17:23.209Z`) into a compact `2026-12-26 13:17` label.
+pub fn short_iso(ts: str) -> str {
+    if ts.len() >= 16 {
+        return "${ts[0..10]} ${ts[11..16]}"
+    }
+    ts.clone()
+}

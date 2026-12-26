@@ -32,8 +32,42 @@ pub fn state_dir() -> str needs { std.sys.Env } {
     std.sys.Env.var("XDG_STATE_HOME") ?? "${home()}/.local/state"
 }
 
+/// Decode `%XX` escapes in a `file://` URI path.
+pub fn decode_file_uri(raw: str) -> str {
+    let s = raw.trim().replace("'", "").replace("\"", "")
+    if s.starts_with("file://") {
+        s = s[7..s.len()].clone()
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() {
+            let h1 = std.enc.hex_nibble(s.byte(i + 1))
+            let h2 = std.enc.hex_nibble(s.byte(i + 2))
+            if h1 is .Some(a) && h2 is .Some(b) {
+                out.push((a << 4) | b)
+                i += 3
+                continue
+            }
+        }
+        out.push(s.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn gsettings_get(schema: str, key: str) -> str needs { std.sys.Process } {
+    let c = std.sys.command("gsettings")
+    c.args = ["get", schema.clone(), key.clone()]
+    c.stderr = .Null
+    match (try std.sys.Process.run_status(c)).ok() {
+        .Some(out) => out.stdout.trim().clone()
+        .None => ""
+    }
+}
+
 /// The picture behind the windows, or empty where we do not know it.
-pub fn wallpaper() -> str needs { std.sys.Env, std.sys.Fs, bloodcast.mac.Mac } {
+pub fn wallpaper() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, bloodcast.mac.Mac } {
     if std.os.target() is .Windows {
         return "${config_dir()}/Microsoft/Windows/Themes/TranscodedWallpaper"
     }
@@ -41,5 +75,22 @@ pub fn wallpaper() -> str needs { std.sys.Env, std.sys.Fs, bloodcast.mac.Mac } {
         return bloodcast.mac.wallpaper()
     }
     let link = "${state_dir()}/omarchy/current/background"
-    std.sys.Fs.read_link(link) ?? ""
+    let omarchy = std.sys.Fs.read_link(link) ?? ""
+    if !omarchy.is_empty() && (std.sys.Fs.exists(omarchy) ?? false) {
+        return omarchy
+    }
+    // GNOME desktop background via gsettings (respecting dark vs light color-scheme).
+    let scheme = gsettings_get("org.gnome.desktop.interface", "color-scheme")
+    let keys = if scheme.contains("prefer-dark") { ["picture-uri-dark", "picture-uri"] } else { ["picture-uri", "picture-uri-dark"] }
+    for key in keys {
+        let uri = gsettings_get("org.gnome.desktop.background", key)
+        if !uri.is_empty() {
+            let path = decode_file_uri(uri)
+            if !path.is_empty() && (std.sys.Fs.exists(path) ?? false) {
+                return path
+            }
+        }
+    }
+    let fallback = "${config_dir()}/background"
+    if std.sys.Fs.exists(fallback) ?? false { fallback } else { "" }
 }

@@ -14,6 +14,12 @@ pub struct Panel {
     priv active: bool = false
     pub scale120: u32 = 120
     priv margin: i32 = 0
+    /// Floating mode (for Notes): anchored to top-right, movable, resizable, and stays open on blur.
+    pub floating: bool = false
+    pub top: i32 = 40
+    pub right: i32 = 40
+    priv wide_log: i32 = bloodcast.draw.WIDTH
+    priv high_log: i32 = bloodcast.draw.HEIGHT
     pub atoms: Atoms = Atoms {}
     pub copy: Copying = Copying {}
     pub layout: Layout = Layout {}
@@ -150,8 +156,16 @@ pub fn Panel.show(mut p: Panel, wide: i32, high: i32, margin: i32) -> bool needs
     let scale = p.scale120.to_f32() / 120.0
     let (w, h, m) = ((wide.to_f32() * scale + 0.5).to_i32(), (high.to_f32() * scale + 0.5).to_i32(), (margin.to_f32() * scale + 0.5).to_i32())
     let (sx, sy, sw, sh) = p.screen()
-    let (x, y) = (sx + (sw - w) / 2, sy + (sh - h) / 2)
+    let (x, y) = if p.floating {
+        let rx = ((p.right - margin).to_f32() * scale + 0.5).to_i32()
+        let ty = ((p.top - margin).to_f32() * scale + 0.5).to_i32()
+        (sx + sw - w - rx, sy + ty)
+    } else {
+        (sx + (sw - w) / 2, sy + (sh - h) / 2)
+    }
     p.margin = margin
+    p.wide_log = wide - 2 * margin
+    p.high_log = high - 2 * margin
     // The shadow is ours to draw, so the desktop must not count it as the window.
     p.wire.set_words(p.window, p.wire.atom("_GTK_FRAME_EXTENTS"), CARDINAL, [m.to_u32(), m.to_u32(), m.to_u32(), m.to_u32()])
     // We chose place and size, and it cannot be resized.
@@ -165,6 +179,44 @@ pub fn Panel.show(mut p: Panel, wide: i32, high: i32, margin: i32) -> bool needs
     p.need_full = false
     p.active = false
     true
+}
+
+/// Move a floating X11 window to logical `(top, right)` from the screen's top-right edge.
+pub fn Panel.move_to(mut p: Panel, top: i32, right: i32, margin: i32) needs { bloodcast.sys.Descriptors } {
+    p.top = top
+    p.right = right
+    if !p.visible { return }
+    let scale = p.scale120.to_f32() / 120.0
+    let w = ((p.wide_log + 2 * margin).to_f32() * scale + 0.5).to_i32()
+    let (sx, sy, sw, _) = p.screen()
+    let rx = ((right - margin).to_f32() * scale + 0.5).to_i32()
+    let ty = ((top - margin).to_f32() * scale + 0.5).to_i32()
+    let (x, y) = (sx + sw - w - rx, sy + ty)
+    let b: Vec<u8> = []
+    for v in [p.window, 3, x.to_u32(), y.to_u32()] { put32(mut b, v) }
+    p.wire.send(12, 0, b)
+    let _ = p.wire.flush()
+}
+
+/// Resize a floating X11 window to logical `(wide, high)` while keeping its top-right anchor.
+pub fn Panel.resize(mut p: Panel, wide: i32, high: i32, margin: i32) needs { bloodcast.sys.Descriptors } {
+    p.margin = margin
+    p.wide_log = wide - 2 * margin
+    p.high_log = high - 2 * margin
+    if !p.visible { return }
+    let scale = p.scale120.to_f32() / 120.0
+    let (w, h) = ((wide.to_f32() * scale + 0.5).to_i32(), (high.to_f32() * scale + 0.5).to_i32())
+    let (sx, sy, sw, _) = p.screen()
+    let rx = ((p.right - margin).to_f32() * scale + 0.5).to_i32()
+    let ty = ((p.top - margin).to_f32() * scale + 0.5).to_i32()
+    let (x, y) = (sx + sw - w - rx, sy + ty)
+    let hints: Vec<u32> = [0x33, x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32(), w.to_u32(), h.to_u32(), w.to_u32(), h.to_u32(), 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    p.wire.set_words(p.window, 40, 41, hints)
+    let b: Vec<u8> = []
+    for v in [p.window, 15, x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32()] { put32(mut b, v) }
+    p.wire.send(12, 0, b)
+    p.need_full = true
+    let _ = p.wire.flush()
 }
 
 priv fn Panel.window_only(p: Panel) -> Vec<u8> {
@@ -300,18 +352,25 @@ pub fn Panel.hear(mut p: Panel, m: Vec<u8>) needs { Host } {
         }
         4 if p.visible => {
             let edge = p.margin.to_f32()
-            let inside = x >= edge && y >= edge && x < (bloodcast.draw.WIDTH + p.margin).to_f32() && y < (bloodcast.draw.HEIGHT + p.margin).to_f32()
+            let inside = x >= edge && y >= edge && x < (p.wide_log + p.margin).to_f32() && y < (p.high_log + p.margin).to_f32()
             match m[1] {
-                1 => p.news.push(if inside { .Click { x, y } } else { .Dismiss })
+                1 => {
+                    if inside {
+                        p.news.push(.Click { x, y })
+                    } else if !p.floating {
+                        p.news.push(.Dismiss)
+                    }
+                }
                 4 => p.news.push(.Scroll(-15.0))
                 5 => p.news.push(.Scroll(15.0))
                 _ => {}
             }
         }
+        5 if p.visible && m[1] == 1 => p.news.push(.Release)
         6 if p.visible => p.news.push(.Move { x, y })
         9 => p.active = true
-        // 1 and 2: somebody only grabbed the keyboard for a moment.
-        10 if p.visible && p.active && m[8] != 1 && m[8] != 2 => p.news.push(.Dismiss)
+        // 1 and 2: somebody only grabbed the keyboard for a moment. Floating notes stay open on blur.
+        10 if p.visible && p.active && !p.floating && m[8] != 1 && m[8] != 2 => p.news.push(.Dismiss)
         12 => {
             if p.visible && u16_at(m, 16) == 0 {
                 p.need_full = true

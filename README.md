@@ -1,39 +1,52 @@
 <div align="center">
 
-<img src="assets/icon.png" alt="The Octopus Logo" width="140" />
+<img src="assets/icon.png" alt="The Octopus Logo" width="150" />
 
 # The Octopus (`TheOctupus`)
 
-**A blazing-fast native desktop launcher with a living obsidian tentacle, built 100% in pure [Blood](https://github.com/anomalyco/blood).**
+**A blazing-fast native desktop launcher with a living black-and-white manga ink tentacle and built-in T3 Code integration — crafted 100% in pure [Blood](https://github.com/anomalyco/blood).**
 
 <p>
-  <img alt="Version" src="https://img.shields.io/badge/release-v0.1.0-c4122f?style=for-the-badge&amp;labelColor=0b0809">
-  <img alt="Pure Blood" src="https://img.shields.io/badge/100%25-Blood-ff2a46?style=for-the-badge&amp;labelColor=0b0809">
-  <img alt="Idle RAM" src="https://img.shields.io/badge/Idle_RAM-6.1_MB-c4122f?style=for-the-badge&amp;labelColor=0b0809">
-  <img alt="Platforms" src="https://img.shields.io/badge/Linux_%C2%B7_macOS_%C2%B7_Windows-1d0509?style=for-the-badge&amp;labelColor=0b0809">
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-GPL--3.0--only-f6eaea?style=for-the-badge&amp;labelColor=0b0809"></a>
+  <img alt="Version" src="https://img.shields.io/badge/release-v0.2.0-111111?style=for-the-badge&amp;labelColor=f7f7f7">
+  <img alt="Pure Blood" src="https://img.shields.io/badge/100%25-Blood-111111?style=for-the-badge&amp;labelColor=f7f7f7">
+  <img alt="Idle RAM" src="https://img.shields.io/badge/Idle_RAM-6.1_MB-111111?style=for-the-badge&amp;labelColor=f7f7f7">
+  <img alt="Platforms" src="https://img.shields.io/badge/Linux_%C2%B7_macOS_%C2%B7_Windows-111111?style=for-the-badge&amp;labelColor=f7f7f7">
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-GPL--3.0--only-111111?style=for-the-badge&amp;labelColor=f7f7f7"></a>
 </p>
 
 <br />
 
-<img src="assets/demo.gif" alt="The Octopus Demo — living animated obsidian tentacle pointing at Most Used apps and retracting into instant Everything Search" width="820" />
+<img src="assets/demo.gif" alt="The Octopus v0.2.0 Demo — black-and-white manga ink tentacle aiming at Most Used commands and drilling into the built-in T3 Code projects & conversations extension" width="820" />
 
 <br />
 
-*One **5 MB** native binary. Zero Electron. Zero Qt. Zero GTK. Only `libc`.*
+*One **4.7 MB** native binary. Zero Electron. Zero Qt. Zero GTK. Only `libc`.*
 
 </div>
 
 ---
 
-## Highlights
+## What's New in `v0.2.0`
 
-- **Living Animated Obsidian Tentacle** — A 10-joint skeletal spine with smooth $C^\infty$ inverse Linear Blend Skinning and damped CCD inverse kinematics. It organically unfurls from the right edge when you open The Octopus, gently breathes and sways while idle, dynamically bends to **point directly at whichever Most Used button you select**, and naturally recoils out of sight the instant you start typing. Toggleable anytime in Settings.
-- **Most Used Quick Buttons** — Instant frosted-glass quick-launch pills for your most-used apps and commands right on the home screen (`Off / 4 / 5 / 6 / 8 / 10`, configurable in Settings).
-- **Built-in Everything Search** — Instant background-indexed search across your Home folder, Useful Folders, or Whole System — available both inline inside Main Search and on a dedicated `Everything Search` page with `ext:`, `*.ext`, `folder:`, `dir:`, and `file:` filters.
-- **Native Glass Blur & Tray** — Frosted glass, acrylic, and mica materials with automatic blur support on Hyprland and GNOME (`blur-my-shell`), plus a pure-Blood Linux system tray icon (`StatusNotifierItem` + `DBusMenu`) that stays quietly in the background when closed.
-- **Start at Login** — One-click autostart toggle in Settings across Linux (`systemd --user` / XDG Autostart), Windows (`HKCU\...\Run`), and macOS (`LaunchAgent`).
-- **All-in-One Power Tools** — Clipboard History (text, links, hex colors, files, images), Snippets, Process & Port Killer, Calculator with units, Emoji Picker, Quicklinks, VS Code Projects, Floating Notes, and 36 built-in themes (including **Piercing Blood**, **Octopus Dark**, **Octopus Light**, **Catppuccin**, **Tokyo Night**, **Dracula**, and **Nord**).
+- **Black-and-White Manga Ink Redesign** — New non-square skewed distressed-print octopus logo, Stark Chiaroscuro Woodcut Ink animated tentacle, and a dedicated pure monochrome **Manga Ink** theme.
+- **Built-in T3 Code Extension (`T3 Code` / `the-octopus toggle t3code`)** — Browse every T3 Code project, drill into its previous conversations, jump straight into any project in T3 Code, start a new conversation with a prompt, continue an existing conversation, or add/open a brand-new project folder directly from The Octopus.
+- **Native Linux / GNOME Upgrades (Zero Extra Tools Required):**
+  - **Floating Markdown Notes on GNOME** — Always-on-top floating notes (`Notes`, `Create Note`, `Create Daily Note`, `Search Notes`) now work natively on GNOME via X11 fallback as well as Wayland layer-shell.
+  - **Pure-Blood MPRIS2 Media Controls** — `Play or Pause`, `Next Track`, and `Previous Track` talk directly over session D-Bus (`org.mpris.MediaPlayer2.*`) — no `playerctl` required.
+  - **GNOME Mica Wallpaper Support** — Automatically resolves GNOME's dark/light desktop wallpaper via `gsettings` for soft blurred **Mica** backgrounds.
+  - **GNOME Custom Per-Command Hotkeys** — Custom shortcuts configured in Settings now register directly into GNOME custom keybindings automatically.
+  - **Working `{calculator}` & `{browser-tab}` Snippet Placeholders** — Built-in inline arithmetic evaluator and active browser tab lookup.
+  - **Populated Recent Projects** — `Search Recent Projects` now surfaces all your T3 Code projects alongside VS Code / Cursor / Windsurf.
+
+---
+
+## Core Highlights
+
+- **Living Animated Tentacle** — 10-joint skeletal spine with smooth $C^\infty$ inverse Linear Blend Skinning and damped CCD inverse kinematics. Unfurls organically from the right edge, breathes gently while idle, dynamically bends to **point directly at whichever Most Used button you select**, and recoils smoothly the instant you type or enter a page.
+- **Most Used Quick Buttons** — Frosted-glass quick-launch pills on the home screen (`Off / 4 / 5 / 6 / 8 / 10`, configurable in Settings).
+- **Built-in Everything Search** — Instant background-indexed search across Home, Useful Folders, or Whole System — both inline in Main Search and on a dedicated `Everything Search` page with `ext:`, `*.ext`, `folder:`, `dir:`, and `file:` filters.
+- **Native Glass Blur, System Tray & Start at Login** — Automatic blur on Hyprland & GNOME (`blur-my-shell`), pure-Blood `StatusNotifierItem` + `DBusMenu` tray icon, and one-click Start at Login across Linux, Windows, and macOS.
+- **All-in-One Power Tools** — Clipboard History, Snippets, Process & Port Killer, Calculator with units, Emoji Picker, Quicklinks, Floating Notes, and 37 themes (**Manga Ink**, **Piercing Blood**, **Octopus Dark**, **Octopus Light**, **Catppuccin**, **Tokyo Night**, **Dracula**, **Nord**, and more).
 
 ---
 
@@ -41,24 +54,22 @@
 
 Measured live on Linux (Fedora 45, GNOME Shell) against Vicinae:
 
-| Metric | **The Octopus `v0.1.0`** | Vicinae | Improvement |
+| Metric | **The Octopus `v0.2.0`** | Vicinae | Improvement |
 | :--- | :---: | :---: | :---: |
 | **Cold Idle RAM (RSS)** | **6.1 MB** | 93.8 MB | **~15× lighter** |
 | **Warm Idle RAM (RSS / PSS)** | **13.5 MB / 11.6 MB** | 93.8 MB | **~7× lighter** |
 | **Peak Memory (cgroup)** | **188.8 MB** | 1,825 MB | **~9.7× lower** |
 | **Idle Background CPU** | **0.00%** | ~0.7% continuous | **Zero wakeups when hidden** |
-| **Disk Footprint** | **5.0 MB** | 935 MB | **~187× smaller** |
+| **Disk Footprint** | **~5.0 MB** | 935 MB | **~187× smaller** |
 | **Background Processes** | **1** | 4 | **Single native binary** |
-
-> The Octopus sleeps at **0.00% CPU** when hidden and uses zero external runtime frameworks — the only shared library it links is `libc`.
 
 ---
 
 ## Install
 
-### Option 1 — Prebuilt Linux Release (`v0.1.0`)
+### Option 1 — Prebuilt Linux Release (`v0.2.0`)
 
-Download `the-octopus-linux-x86_64.tar.gz` from the **[v0.1.0 Release](https://github.com/ahmadyacz/TheOctupus/releases/tag/v0.1.0)**:
+Download `the-octopus-linux-x86_64.tar.gz` from the **[v0.2.0 Release](https://github.com/ahmadyacz/TheOctupus/releases/tag/v0.2.0)**:
 
 ```sh
 tar -xzf the-octopus-linux-x86_64.tar.gz
@@ -110,9 +121,10 @@ BLOOD_CC=clang blood check src && BLOOD_CC=clang blood test
 ```text
 the-octopus                  Start daemon in the background (with system tray)
 the-octopus toggle           Open or hide the launcher
-the-octopus toggle <page>    Open directly to clipboard | everything | files |
-                             snippets | killer | ports | emoji | themes | settings
-the-octopus notes            Toggle floating Markdown notes
+the-octopus toggle t3code    Jump straight to the built-in T3 Code projects & conversations page
+the-octopus toggle <page>    clipboard | everything | files | projects | snippets |
+                             killer | ports | emoji | themes | settings
+the-octopus notes            Toggle floating Markdown notes (Wayland & GNOME X11)
 the-octopus quit             Stop the background daemon
 ```
 

@@ -15,6 +15,7 @@ pub struct Launcher {
     /// The apps the person came from, the one in use first.
     pub in_front: Vec<str> = []
     pub omarchy: bloodcast.omarchy.Menu = bloodcast.omarchy.Menu.new()
+    pub t3_projects: Vec<bloodcast.sources.T3Project> = []
     /// Scripts to run beside the drawing: what for, and the script. The answers go to `answer_omarchy`.
     pub questions: Vec<(str, str)> = []
     /// How many searches back the one in the field was brought from; 0 when it was typed.
@@ -112,6 +113,11 @@ pub enum Act {
     /// Close and run a shell command.
     Shell(str)
     ClickTray { app: bloodcast.sources.TrayApp, entry: bloodcast.sources.TrayEntry }
+    /// T3 Code extension actions.
+    T3OpenProject(str)
+    T3NewProject { path: str, title: str }
+    T3StartThread { path: str, title: str, message: str }
+    T3ContinueThread { path: str, thread_id: str, message: str }
 }
 
 pub fn Launcher.new() -> Launcher {
@@ -205,6 +211,8 @@ priv fn Launcher.look_for(mut l: Launcher, words: str) {
         l.search_files(want)
     } else if l.page.clone() is .Omarchy(inside) {
         l.search_omarchy(inside, want)
+    } else if l.page.clone() is .T3Code(project_id) {
+        l.search_t3code(project_id, want)
     } else if l.page.clone() is .Section(section) {
         l.search_section(section, want)
     } else if want.is_empty() {
@@ -312,7 +320,7 @@ priv fn Launcher.fill_quick_buttons(mut l: Launcher, limit: u64) {
         l.add(idx, "")
     }
     // 3. Top up with helpful built-in commands when little usage history exists yet.
-    for id in ["everything", "clipboard", "files", "settings", "themes", "emoji", "snippets", "quicklinks", "processes", "ports"] {
+    for id in ["t3code", "everything", "clipboard", "files", "settings", "themes", "emoji", "snippets", "quicklinks", "processes", "ports"] {
         if l.found.len() >= limit { return }
         for i in 0..l.items.len() {
             if l.items[i].id == id && !l.off(id) && !shown(l.found, i) {
@@ -511,6 +519,9 @@ priv fn Launcher.possible(l: Launcher) -> Vec<Action> {
     if l.page is .Omarchy(_) {
         return l.omarchy_actions()
     }
+    if l.page.clone() is .T3Code(project_id) {
+        return l.t3code_actions(project_id)
+    }
     let at = l.found[l.view.selected]
     if l.page is .Programs {
         return program_actions(l.programs[at])
@@ -549,6 +560,9 @@ priv fn Launcher.carry(mut l: Launcher, action: str) -> Act {
     }
     if l.page is .Omarchy(_) {
         return l.omarchy_act(action)
+    }
+    if l.page.clone() is .T3Code(project_id) {
+        return l.t3code_act(project_id, action)
     }
     if l.page is .Programs {
         return l.program_act(action)

@@ -563,6 +563,9 @@ pub fn Window.show(mut w: Window, wide: i32, high: i32, margin: i32) -> bool nee
     }
     if w.panel_x.on() {
         w.last = []
+        w.panel_x.floating = w.floating
+        w.panel_x.top = w.top
+        w.panel_x.right = w.right
         let shown = w.panel_x.show(wide, high, margin)
         w.scale120 = w.panel_x.scale120
         return shown
@@ -615,11 +618,15 @@ priv fn Window.put(mut w: Window, margin: i32) { w.socket.request(w.panel.role, 
 
 /// Move a floating window to `top` and `right`; seen at once.
 pub fn Window.move_to(mut w: Window, top: i32, right: i32, margin: i32) needs { System } {
+    w.top = top
+    w.right = right
+    if w.panel_x.on() {
+        w.panel_x.move_to(top, right, margin)
+        return
+    }
     if w.panel.surface == 0 {
         return
     }
-    w.top = top
-    w.right = right
     w.put(margin)
     w.socket.request(w.panel.surface, 6, [])
     // Places are told from the corner of the window. Those from before it moved mean nothing now.
@@ -628,7 +635,12 @@ pub fn Window.move_to(mut w: Window, top: i32, right: i32, margin: i32) needs { 
 }
 
 /// Another size from the next picture on.
-pub fn Window.resize(mut w: Window, wide: i32, high: i32, margin: i32) {
+pub fn Window.resize(mut w: Window, wide: i32, high: i32, margin: i32) needs { System } {
+    if w.panel_x.on() {
+        w.last = []
+        w.panel_x.resize(wide, high, margin)
+        return
+    }
     if w.panel.surface == 0 {
         return
     }

@@ -50,10 +50,10 @@ pub fn json_text(text: str, key: str) -> Option<str> {
 
 priv struct Found { link: str, workspace: bool, when: i64 }
 
-pub fn projects() -> Vec<Item> needs { Disk } {
+pub fn projects() -> Vec<Item> needs { Disk, std.sys.Process } {
     let home = bloodcast.sys.home()
     let config = bloodcast.sys.config_dir()
-    let items: Vec<Item> = []
+    let items: Vec<Item> = t3code_project_items()
     for editor in EDITORS.split("\n") {
         let parts: Vec<str> = editor.split(":")
         let base = "$config/${parts[0]}/User/workspaceStorage"

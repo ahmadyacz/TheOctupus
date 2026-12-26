@@ -1,0 +1,30 @@
+namespace bloodcast.sources
+
+test "t3code parser loads projects, attaches threads, and ignores empty lines" {
+    let raw_p = "p1\tBloodCast\t/home/u/Desktop/BloodCast\t2026-12-26T10:00:00.000Z\np2\t\t/home/u/Work/App\t2026-12-25T09:00:00.000Z\n"
+    let ps = parse_t3_projects(raw_p)
+    assert ps.len() == 2
+    assert ps[0].title == "BloodCast"
+    assert ps[1].title == "App"
+    let raw_t = "t1\tp1\tLinux build\tantigravity\t2026-12-26T13:17:23.000Z\nt2\tp1\t\tcodex\t2026-12-26T11:00:00.000Z\n"
+    attach_t3_threads(mut ps, raw_t)
+    assert ps[0].threads.len() == 2
+    assert ps[0].threads[0].title == "Linux build"
+    assert ps[0].threads[1].title == "Untitled conversation"
+    assert ps[0].updated == "2026-12-26T13:17:23.000Z"
+    assert short_iso("2026-12-26T13:17:23.209Z") == "2026-12-26 13:17"
+}
+
+test "gnome hotkey accelerator and file uri decoding" {
+    assert bloodcast.sys.gnome_accel("Super Shift K") == "<Super><Shift>k"
+    assert bloodcast.sys.gnome_accel("Alt Space") == "<Alt>space"
+    assert bloodcast.sys.gnome_accel("Ctrl Alt Return") == "<Primary><Alt>Return"
+    assert bloodcast.sys.decode_file_uri("'file:///home/u/My%20Wallpapers/bg.png'") == "/home/u/My Wallpapers/bg.png"
+}
+
+test "snippet calculator and browser-tab placeholders work" {
+    let c = bloodcast.snippets.Context { clipboard: ["(12 + 8) * 3"], browser_tab: "https://github.com/ahmadyacz/TheOctupus" }
+    assert bloodcast.snippets.fill("Ans: {calculator}", c).text == "Ans: 60"
+    assert bloodcast.snippets.fill("{calculator expr=\"2^10 / 4\"}", c).text == "256"
+    assert bloodcast.snippets.fill("Tab: {browser-tab}", c).text == "Tab: https://github.com/ahmadyacz/TheOctupus"
+}
