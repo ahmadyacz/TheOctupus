@@ -52,6 +52,7 @@ pub struct Desk {
     toast: str = ""
     checked: u64 = 0
     blinks: u64 = 0
+    appearance: bloodcast.sys.Appearance = bloodcast.sys.Appearance.new()
     dirty: bool = true
     quit: bool = false
 }
@@ -543,11 +544,14 @@ pub fn Desk.visit(mut d: Desk, at: u64) needs { Desktop } {
 
 pub fn Desk.paint(mut d: Desk) needs { Desktop } {
     d.dirty = false
-    let blurs = bloodcast.sys.blurs()
+    let now = std.sys.Clock.now()
+    d.appearance.refresh(now)
+    let blurs = d.appearance.blurs
     let material = if d.material != "solid" && !blurs { "mica" } else { d.material.clone() }
     let scale = d.window.scale120
     d.painter.resize(WIDE, d.high)
-    d.painter.wear(d.theme, material, blurs, if material == "mica" { bloodcast.sys.wallpaper() } else { "" })
+    let paper = if material == "mica" { d.appearance.paper_at(now) } else { "" }
+    d.painter.wear(d.theme, material, blurs, paper)
     d.painter.prepare(scale)
     let z = d.zoom()
     d.rows = lay(mut d.painter, d.field.text, d.field.caret, (WIDE - 2 * SIDE).to_f32(), z)

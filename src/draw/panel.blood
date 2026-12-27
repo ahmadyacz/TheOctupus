@@ -215,7 +215,13 @@ pub fn Painter.prepare(mut p: Painter, scale120: u32) {
         c.outline(x0, y0, x1, y1, r, 1.0, p.look.line)
         p.empty = c
     }
-    p.canvas = Canvas { w: p.empty.w, h: p.empty.h, px: p.empty.px.clone(), bottom: p.empty.h }
+    if p.canvas.w != p.empty.w || p.canvas.h != p.empty.h || p.canvas.px.len() != p.empty.px.len() {
+        p.canvas = Canvas { w: p.empty.w, h: p.empty.h, px: p.empty.px.clone(), bottom: p.empty.h }
+    } else {
+        bloodcast.draw.copy_row(mut p.canvas.px, p.empty.px, 0, p.empty.px.len())
+        p.canvas.top = 0
+        p.canvas.bottom = p.empty.h
+    }
 }
 
 /// Give back what is only needed while the panel is open.

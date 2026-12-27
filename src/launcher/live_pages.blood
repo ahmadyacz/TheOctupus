@@ -210,7 +210,8 @@ pub fn Launcher.renew(mut l: Launcher, move items: Vec<bloodcast.sources.Item>, 
         return
     }
     let plain = l.page is .Root || l.page is .Section(_)
-    let was = if plain && l.view.selected < l.found.len() { l.items[l.found[l.view.selected]].id.clone() } else { "" }
+    let known = plain && l.view.selected < l.found.len() && l.found[l.view.selected] < l.items.len()
+    let was = if known { l.items[l.found[l.view.selected]].id.clone() } else { "" }
     let (scroll, first) = (l.view.scroll, l.view.selected == 0)
     l.items = move items
     l.weights = move weights
@@ -218,11 +219,12 @@ pub fn Launcher.renew(mut l: Launcher, move items: Vec<bloodcast.sources.Item>, 
         return
     }
     l.search()
-    if first {
+    if first || !known {
         return
     }
     for row in 0..l.found.len() {
-        if l.items[l.found[row]].id == was {
+        let i = l.found[row]
+        if i < l.items.len() && l.items[i].id == was {
             l.view.scroll = scroll
             l.pick(row)
             return

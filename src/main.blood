@@ -1,7 +1,7 @@
 /// The command line and the event loop.
 namespace bloodcast
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.3.0"
 
 priv const HELP: str = "the-octopus: a fast native launcher
 
@@ -104,6 +104,14 @@ priv struct App {
     shown_files: u64 = 0
     /// The tray has to be asked again, once the first picture is on the screen.
     look: bool = false
+    /// Desktop blur and wallpaper, refreshed at a low rate.
+    appearance: bloodcast.sys.Appearance = bloodcast.sys.Appearance.new()
+    /// T3 Code's projects and conversations, kept while its database stays the same.
+    t3: bloodcast.sources.T3Cache = bloodcast.sources.T3Cache.new()
+    /// The items from sources, notes, links and snippets, kept until the next refresh.
+    base_items: Vec<bloodcast.sources.Item> = []
+    tail_items: Vec<bloodcast.sources.Item> = []
+    base_good: bool = false
     sample: bloodcast.sources.Sample = bloodcast.sources.Sample {}
     /// Programs that start again as soon as their old processes are gone.
     returning: Vec<Returning> = []
@@ -341,6 +349,7 @@ priv fn App.show(mut a: App) needs { Host } {
         return
     }
     let m = bloodcast.draw.MARGIN
+    a.appearance.refresh(std.sys.Clock.now())
     let readable = a.prepare()
     a.follow_keys()
     a.open = a.window.show(bloodcast.draw.WIDTH + 2 * m, bloodcast.draw.HEIGHT + 2 * m, m)
@@ -349,7 +358,7 @@ priv fn App.show(mut a: App) needs { Host } {
     a.light_caret()
     let glass = a.launcher.material() == "glass" || a.launcher.material() == "acrylic"
     // On macOS the blur is there at once, so the panel only fades in without it.
-    a.painter.moves.arriving = !bloodcast.sys.blurs() || (std.os.target() is .MacOs && !glass)
+    a.painter.moves.arriving = !a.appearance.blurs || (std.os.target() is .MacOs && !glass)
     if !readable {
         a.complain("settings.json has a mistake in it, so it was not used")
     }
@@ -398,6 +407,7 @@ priv fn App.prepare(mut a: App) -> bool needs { Host } {
     a.launcher.links = bloodcast.quicklinks.Links.load()
     a.launcher.library = bloodcast.snippets.Library.load()
     a.launcher.omarchy.refresh()
+    a.base_good = false
     let items = a.gather()
     // The two last used windows, the newest first.
     a.front = []
@@ -419,18 +429,57 @@ priv fn App.prepare(mut a: App) -> bool needs { Host } {
     readable
 }
 
-priv fn App.gather(a: App) -> Vec<bloodcast.sources.Item> needs { Host } {
-    let s = a.launcher.settings.clone()
-    let items = bloodcast.sources.all(s.commands, s.web)
-    // Other desktops do not tell which windows there are.
-    if std.os.target() is .Linux && !bloodcast.sys.is_hyprland() { items.retain(|i| i.id != "windows") }
-    // Only Hyprland is asked to move them so far.
-    if !(std.os.target() is .Linux) || !bloodcast.sys.is_hyprland() { items.retain(|i| i.id != "layouts" && i.section != bloodcast.arrange.SECTION) }
-    if a.launcher.omarchy.list.is_empty() {
-        items.retain(|i| i.id != "omarchy")
-    } else if s.show_omarchy {
-        for i in a.launcher.omarchy_items() { items.push(i.clone()) }
+priv fn App.gather(mut a: App) -> Vec<bloodcast.sources.Item> needs { Host } {
+    if !a.base_good {
+        let (head, tail) = a.gather_static()
+        a.base_items = head
+        a.tail_items = tail
+        a.base_good = true
     }
+    a.gather_live()
+}
+
+/// The sources that do not change while the panel is open: commands, apps, projects, omarchy,
+/// notes, quicklinks and snippets.
+priv fn App.gather_static(mut a: App) -> (Vec<bloodcast.sources.Item>, Vec<bloodcast.sources.Item>) needs { Host } {
+    let s = a.launcher.settings.clone()
+    let head = bloodcast.sources.all_with(s.commands, s.web, mut a.t3)
+    // Other desktops do not tell which windows there are.
+    if std.os.target() is .Linux && !bloodcast.sys.is_hyprland() { head.retain(|i| i.id != "windows") }
+    // Only Hyprland is asked to move them so far.
+    if !(std.os.target() is .Linux) || !bloodcast.sys.is_hyprland() { head.retain(|i| i.id != "layouts" && i.section != bloodcast.arrange.SECTION) }
+    if a.launcher.omarchy.list.is_empty() {
+        head.retain(|i| i.id != "omarchy")
+    } else if s.show_omarchy {
+        for i in a.launcher.omarchy_items() { head.push(i.clone()) }
+    }
+    if !s.show_projects {
+        for i in 0..head.len() {
+            if head[i].section == bloodcast.sources.PROJECTS { head[i].page_only = true }
+        }
+    }
+    let tail: Vec<bloodcast.sources.Item> = []
+    // The notes window needs a desktop with layers.
+    if !(std.os.target() is .Linux) || a.window.panel_x.on() {
+        head.retain(|i| !i.id.starts_with("notes") && i.id != "note-new" && i.id != "note-daily")
+    } else {
+        for n in bloodcast.notes.items() { tail.push(n.clone()) }
+    }
+    for q in a.launcher.links.list {
+        tail.push(bloodcast.sources.Item { id: "quicklink:${q.name}", title: q.name.clone(), kind: "Quicklink", section: bloodcast.sources.QUICKLINKS, verb: "Open Quicklink", icon: "glyph:link", words: q.link.clone() })
+    }
+    if s.show_snippets {
+        for n in a.launcher.library.list {
+            tail.push(bloodcast.sources.Item { id: "snip:${n.name}", title: n.name.clone(), subtitle: n.keyword.clone(), kind: "Snippet", section: "Snippets", verb: "Paste", icon: "glyph:snippet", words: n.keyword.clone(), quiet: true })
+        }
+    }
+    (head, tail)
+}
+
+/// Everything that can change between openings, added around the cached static items.
+priv fn App.gather_live(a: App) -> Vec<bloodcast.sources.Item> needs { Host } {
+    let s = a.launcher.settings.clone()
+    let items = a.base_items.clone()
     let open = bloodcast.sys.windows()
     bloodcast.sources.with_windows(mut items, open)
     for w in bloodcast.sources.window_items(open) {
@@ -442,11 +491,6 @@ priv fn App.gather(a: App) -> Vec<bloodcast.sources.Item> needs { Host } {
         items.push(one)
     }
     bloodcast.sources.with_tray(mut items, a.tray)
-    if !s.show_projects {
-        for i in 0..items.len() {
-            if items[i].section == bloodcast.sources.PROJECTS { items[i].page_only = true }
-        }
-    }
     let running = a.launcher.running()
     for i in bloodcast.sources.port_items(running, a.ports) {
         let port = i.clone()
@@ -456,20 +500,7 @@ priv fn App.gather(a: App) -> Vec<bloodcast.sources.Item> needs { Host } {
     if s.show_running {
         for i in bloodcast.sources.program_items(running) { items.push(i.clone()) }
     }
-    // The notes window needs a desktop with layers.
-    if !(std.os.target() is .Linux) || a.window.panel_x.on() {
-        items.retain(|i| !i.id.starts_with("notes") && i.id != "note-new" && i.id != "note-daily")
-    } else {
-        for n in bloodcast.notes.items() { items.push(n.clone()) }
-    }
-    for q in a.launcher.links.list {
-        items.push(bloodcast.sources.Item { id: "quicklink:${q.name}", title: q.name.clone(), kind: "Quicklink", section: bloodcast.sources.QUICKLINKS, verb: "Open Quicklink", icon: "glyph:link", words: q.link.clone() })
-    }
-    if s.show_snippets {
-        for n in a.launcher.library.list {
-            items.push(bloodcast.sources.Item { id: "snip:${n.name}", title: n.name.clone(), subtitle: n.keyword.clone(), kind: "Snippet", section: "Snippets", verb: "Paste", icon: "glyph:snippet", words: n.keyword.clone(), quiet: true })
-        }
-    }
+    for i in a.tail_items { items.push(i.clone()) }
     items
 }
 
@@ -721,9 +752,11 @@ priv fn App.paint(mut a: App) needs { Host } {
     let material = a.launcher.material()
     // Without blur, sharp things behind glass would shine through the words, so it gets the soft
     // colours of the wallpaper instead.
-    let blurs = bloodcast.sys.blurs()
+    a.appearance.refresh(now)
+    let blurs = a.appearance.blurs
     if material != "solid" && !blurs { material = "mica" }
-    a.painter.wear(a.launcher.theme(), material, blurs, if material == "mica" { bloodcast.sys.wallpaper() } else { "" })
+    let paper = if material == "mica" { a.appearance.paper_at(now) } else { "" }
+    a.painter.wear(a.launcher.theme(), material, blurs, paper)
     a.window.glass(blurs && (material == "glass" || material == "acrylic"), (a.painter.look.text >> 16) & 255 > 128, bloodcast.draw.MARGIN)
     a.launcher.view.buttons = a.painter.paint(a.launcher.view, a.window.scale120)
     a.window.present(a.painter.canvas.px, a.painter.canvas.w, a.painter.canvas.h)
@@ -795,7 +828,7 @@ priv fn App.turn_to(mut a: App, page: u8) needs { Host } {
         'm' => a.launcher.show_omarchy("")
         '3' => {
             a.launcher.home_dir = bloodcast.sys.home()
-            a.launcher.t3_projects = bloodcast.sources.load_t3code()
+            a.launcher.t3_projects = bloodcast.sources.load_t3_cached(mut a.t3)
             a.launcher.show_t3code("")
         }
         'e' => {
@@ -878,7 +911,10 @@ priv fn App.act(mut a: App, act: bloodcast.launcher.Act) needs { Host } {
             }
         }
         .Do { action, id } => a.carry(action, id)
-        .Save(said) => if a.launcher.library.save() { a.tell(said) } else { a.complain(UNREADABLE) }
+        .Save(said) => {
+            if a.launcher.library.save() { a.tell(said) } else { a.complain(UNREADABLE) }
+            a.base_good = false
+        }
         .Use { text, answers, paste } => a.use_snippet(text, answers, paste)
         .Import(path) => a.import_from(path)
         .Export(list) => a.export(list)
@@ -901,6 +937,7 @@ priv fn App.act(mut a: App, act: bloodcast.launcher.Act) needs { Host } {
         .SaveSettings => {
             a.unsaved = true
             a.dirty = true
+            a.base_good = false
         }
         .Say(text) => a.copy_text(text)
         .SayAndHide(text) => {
@@ -914,6 +951,7 @@ priv fn App.act(mut a: App, act: bloodcast.launcher.Act) needs { Host } {
         }
         .SaveLinks(said) => {
             if a.launcher.links.save() { a.tell(said) } else { a.complain("quicklinks.json has a mistake in it, so nothing was saved") }
+            a.base_good = false
             a.look = true
         }
         .OpenLink { link, with, answers } => a.open_link(link, with, answers)
@@ -1313,6 +1351,7 @@ priv fn App.read_keywords(mut a: App) needs { Host } {
     }
     a.keywords_from = changed
     a.launcher.library = bloodcast.snippets.Library.load()
+    a.base_good = false
     a.keywords = []
     a.keyword_names = []
     for s in a.launcher.library.list {
@@ -1418,6 +1457,7 @@ priv fn App.import_from(mut a: App, path: str) needs { Host } {
         return
     }
     let added = a.launcher.library.merge(list)
+    a.base_good = false
     a.launcher.show_snippets()
     if !a.launcher.library.save() {
         a.complain(UNREADABLE)

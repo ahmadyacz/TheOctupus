@@ -66,6 +66,42 @@ priv fn gsettings_get(schema: str, key: str) -> str needs { std.sys.Process } {
     }
 }
 
+/// Desktop blur and wallpaper, resolved now and then instead of on every painted frame.
+pub struct Appearance {
+    pub blurs: bool = false
+    pub paper: str = ""
+    priv checked: u64 = 0
+    priv paper_checked: u64 = 0
+}
+
+pub fn Appearance.new() -> Appearance { Appearance {} }
+
+/// Whether the desktop blurs what is behind windows; cheap outside wallpaper lookups.
+pub fn Appearance.refresh(mut a: Appearance, now: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, bloodcast.mac.Mac } {
+    if a.checked != 0 && now >= a.checked && now - a.checked < 15_000_000_000 {
+        return
+    }
+    a.blurs = blurs()
+    if a.blurs {
+        a.paper = ""
+        a.paper_checked = 0
+    }
+    a.checked = now
+}
+
+/// The wallpaper, looked up only when the panel actually shows it.
+pub fn Appearance.paper_at(mut a: Appearance, now: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, bloodcast.mac.Mac } {
+    if a.blurs {
+        return ""
+    }
+    if a.paper_checked != 0 && now >= a.paper_checked && now - a.paper_checked < 15_000_000_000 {
+        return a.paper.clone()
+    }
+    a.paper = wallpaper()
+    a.paper_checked = now
+    a.paper.clone()
+}
+
 /// The picture behind the windows, or empty where we do not know it.
 pub fn wallpaper() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, bloodcast.mac.Mac } {
     if std.os.target() is .Windows {

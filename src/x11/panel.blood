@@ -260,7 +260,7 @@ pub fn Panel.unshare(mut p: Panel) needs { bloodcast.wayland.System } {
 }
 
 /// The window appears with its first picture. Only rows `from..to` are new.
-pub fn Panel.present(mut p: Panel, data: Vec<u8>, wide: i32, high: i32, from: i32, to: i32, first: bool) needs { bloodcast.wayland.System } {
+pub fn Panel.present(mut p: Panel, move data: Vec<u8>, wide: i32, high: i32, from: i32, to: i32, first: bool) needs { bloodcast.wayland.System } {
     if first && !p.mapped {
         p.mapped = true
         let window = p.window_only()
@@ -273,7 +273,7 @@ pub fn Panel.present(mut p: Panel, data: Vec<u8>, wide: i32, high: i32, from: i3
     let b: Vec<u8> = []
     if p.share(wide, high) {
         let file = std.os.from_raw(p.memory)
-        let bytes = std.bytes.Bytes.from_vec(data.clone())
+        let bytes = std.bytes.Bytes.from_vec(move data)
         let start = (from * wide * 4).to_u64()
         let done: u64 = 0
         while done < bytes.len() {

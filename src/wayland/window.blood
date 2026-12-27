@@ -220,21 +220,34 @@ priv fn open_here(control: i32) -> Result<Window, str> needs { System } {
     let .Some(socket) = Socket.open(if name.starts_with("/") { name } else { "$dir/$name" }) else {
         return .Err("no Wayland display")
     }
-    let made: Option<std.sys.Poller> = try {
-        let p = std.sys.Poll.open()?
-        std.sys.Poll.register(mut p, socket.fd, COMPOSITOR, std.sys.Interest.of(.Readable))?
-        std.sys.Poll.register(mut p, control, CONTROL, std.sys.Interest.of(.Readable))?
-        .Some(move p)
-    } catch { _ => .None }
-    let .Some(poller) = move made else { return .Err("the kernel refused to watch for events") }
+    let opened: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { _ => .None }
+    let .Some(started) = opened else {
+        bloodcast.sys.close(socket.fd)
+        return .Err("the kernel refused to watch for events")
+    }
+    let poller = started
+    let watched = try {
+        std.sys.Poll.register(mut poller, socket.fd, COMPOSITOR, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register(mut poller, control, CONTROL, std.sys.Interest.of(.Readable))?
+        true
+    } catch { _ => false }
+    if !watched {
+        std.sys.Poll.close(mut poller) ?? ()
+        bloodcast.sys.close(socket.fd)
+        return .Err("the kernel refused to watch for events")
+    }
     let w = Window { socket: move socket, control, poller: move poller, panel_x: bloodcast.x11.Panel.none() }
     w.socket.request(1, 1, [.U(REGISTRY)])
     // The first answer lists the globals; the second brings the keyboard and pointer.
     if !w.settle() || !w.settle() {
+        std.sys.Poll.close(mut w.poller) ?? ()
+        bloodcast.sys.close(w.socket.fd)
         return .Err("the compositor hung up")
     }
     w.clipboard_ready()
     if w.compositor == 0 || w.shm == 0 || w.seat == 0 || w.layers == 0 || w.viewporter == 0 {
+        std.sys.Poll.close(mut w.poller) ?? ()
+        bloodcast.sys.close(w.socket.fd)
         return .Err("this compositor has no layer-shell support")
     }
     .Ok(move w)
@@ -746,9 +759,13 @@ pub fn Window.present(mut w: Window, pixels: Vec<u32>, wide: i32, high: i32) nee
             (from, to)
         }
         w.panel_x.present(bloodcast.draw.bytes_of(pixels, xfrom * across, xto * across), wide, high, xfrom.to_i32(), xto.to_i32(), w.last.is_empty())
-        w.last = pixels.clone()
-        // Nobody says when a picture is on the screen, so at most 120 a second have to do.
-        w.frame = std.sys.Clock.now() + 8_000_000
+        if w.last.len() != pixels.len() {
+            w.last = pixels.clone()
+        } else if xto > xfrom {
+            bloodcast.draw.copy_row(mut w.last, pixels, xfrom * across, (xto - xfrom) * across)
+        }
+        // Nobody says when a picture is on the screen, so at most 30 a second have to do.
+        w.frame = std.sys.Clock.now() + 33_000_000
         return
     }
     let at = w.buffers.len()

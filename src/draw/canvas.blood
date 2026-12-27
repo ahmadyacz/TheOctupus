@@ -295,6 +295,19 @@ pub fn Canvas.turn(mut c: Canvas, before: Canvas, ground: Canvas, done: f32, way
 
 /// Lay `color` wherever a picture has something, as strongly as the picture does.
 pub fn Canvas.tint(mut c: Canvas, x0: i32, y0: i32, p: Canvas, color: u32) {
-    let cover: Vec<u8> = p.px.map(|v| (v >> 24).to_u8())
-    c.stamp(x0, y0, p.w.to_u64(), p.h.to_u64(), cover, color)
+    let wide = p.w.to_u64()
+    for row in 0..p.h.to_u64() {
+        let y = y0 + row.to_i32()
+        if y < c.top || y >= c.bottom {
+            continue
+        }
+        for col in 0..wide {
+            let x = x0 + col.to_i32()
+            let part = p.px[row * wide + col] >> 24
+            if part > 0 && x >= 0 && x < c.w {
+                let i = (y * c.w + x).to_u64()
+                c.px[i] = over(c.px[i], color, part)
+            }
+        }
+    }
 }

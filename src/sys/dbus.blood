@@ -367,11 +367,14 @@ priv fn Bus.read(mut b: Bus, until: u64) -> bool needs { BusNeeds } {
         return false
     }
     let ready: Vec<std.sys.PollEvent> = []
+    let opened: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { _ => .None }
+    let .Some(started) = opened else { return false }
+    let p = started
     let n = try {
-        let p = std.sys.Poll.open()?
         std.sys.Poll.register(mut p, b.fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
         std.sys.Poll.wait(mut p, mut ready, .Some(until - now))?
     } catch { _ => 0u64 }
+    std.sys.Poll.close(mut p) ?? ()
     if n == 0 {
         return false
     }

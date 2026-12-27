@@ -18,6 +18,15 @@ pub struct T3Project {
     pub threads: Vec<T3Thread> = []
 }
 
+/// The projects read last time, kept while the database files stay the same.
+pub struct T3Cache {
+    priv stamp: str = ""
+    priv loaded: bool = false
+    priv projects: Vec<T3Project> = []
+}
+
+pub fn T3Cache.new() -> T3Cache { T3Cache {} }
+
 priv fn t3_db_path() -> str needs { Disk } {
     let custom = std.sys.Env.var("T3CODE_HOME") ?? ""
     if !custom.is_empty() {
@@ -33,6 +42,15 @@ priv fn run_sqlite(db: str, sql: str) -> str needs { std.sys.Process } {
     match (try std.sys.Process.run_status(c)).ok() {
         .Some(out) => out.stdout
         .None => ""
+    }
+}
+
+/// `time:length:inode`, or `0` when the file is not there.
+priv fn file_stamp(path: str) -> str needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { _ => .None }
+    match st {
+        .Some(s) => "${s.modified.ns}:${s.len}:${s.inode}"
+        .None => "0"
     }
 }
 
@@ -99,39 +117,60 @@ pub fn attach_t3_threads(mut projects: Vec<T3Project>, raw: str) {
     }
 }
 
+/// One sqlite3 run for both tables: `P` rows carry projects, `T` rows conversations.
+priv const T3_QUERY: str = "SELECT 'P', project_id, COALESCE(title, ''), COALESCE(workspace_root, ''), COALESCE(updated_at, ''), COALESCE(updated_at, '') FROM (SELECT * FROM projection_projects WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY updated_at DESC) UNION ALL SELECT 'T', thread_id, project_id, COALESCE(title, ''), COALESCE(default_provider, ''), COALESCE(updated_at, '') FROM (SELECT * FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL AND thread_id NOT LIKE 'thread:subagent:%' AND thread_id NOT LIKE 'thread:delegated-task:%' ORDER BY updated_at DESC LIMIT 200) ORDER BY 1, 6 DESC;"
+
 /// Read all active T3 Code projects and their top-level conversations, most recently active first.
 pub fn load_t3code() -> Vec<T3Project> needs { Disk, std.sys.Process } {
     let db = t3_db_path()
     if !(std.sys.Fs.exists(db) ?? false) {
         return []
     }
-    let proj_sql = "SELECT project_id, COALESCE(title, ''), COALESCE(workspace_root, ''), COALESCE(updated_at, '') FROM projection_projects WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY updated_at DESC;"
-    let thread_sql = "SELECT thread_id, project_id, COALESCE(title, ''), COALESCE(default_provider, ''), COALESCE(updated_at, '') FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL AND thread_id NOT LIKE 'thread:subagent:%' AND thread_id NOT LIKE 'thread:delegated-task:%' ORDER BY updated_at DESC LIMIT 200;"
-    let projects = parse_t3_projects(run_sqlite(db, proj_sql))
-    attach_t3_threads(mut projects, run_sqlite(db, thread_sql))
-    // Sort by newest activity descending (ISO-8601 timestamps sort lexicographically).
-    let n = projects.len()
-    for i in 0..n {
-        let best = i
-        for j in i + 1..n {
-            if projects[j].updated > projects[best].updated {
-                best = j
-            }
+    let raw = run_sqlite(db, T3_QUERY)
+    let proj_raw = ""
+    let thread_raw = ""
+    for line in raw.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
         }
-        if best != i {
-            let tmp = projects[i].clone()
-            projects[i] = projects[best].clone()
-            projects[best] = tmp
+        let cols: Vec<str> = trimmed.split("\t")
+        if cols.len() >= 5 && cols[0] == "P" {
+            proj_raw = "$proj_raw${cols[1]}\t${cols[2]}\t${cols[3]}\t${cols[4]}\n"
+        } else if cols.len() >= 6 && cols[0] == "T" {
+            thread_raw = "$thread_raw${cols[1]}\t${cols[2]}\t${cols[3]}\t${cols[4]}\t${cols[5]}\n"
         }
     }
+    let projects = parse_t3_projects(proj_raw)
+    attach_t3_threads(mut projects, thread_raw)
+    // Sort by newest activity descending (ISO-8601 timestamps sort lexicographically).
+    projects.sort_by { a, b => b.updated.cmp(a.updated) }
     projects
+}
+
+/// Read the projects unless the database and its write-ahead log have not changed since last time.
+pub fn load_t3_cached(mut c: T3Cache) -> Vec<T3Project> needs { Disk, std.sys.Process } {
+    let db = t3_db_path()
+    let stamp = "${db}\t${file_stamp(db)}\t${file_stamp("${db}-wal")}"
+    if c.loaded && c.stamp == stamp {
+        return c.projects.clone()
+    }
+    let projects = load_t3code()
+    c.stamp = stamp
+    c.projects = projects
+    c.loaded = true
+    c.projects.clone()
 }
 
 /// Also surface T3 Code projects inside `Search Recent Projects`.
 pub fn t3code_project_items() -> Vec<Item> needs { Disk, std.sys.Process } {
+    t3code_items_from(load_t3code())
+}
+
+pub fn t3code_items_from(projects: Vec<T3Project>) -> Vec<Item> needs { Disk } {
     let home = bloodcast.sys.home()
     let out: Vec<Item> = []
-    for p in load_t3code() {
+    for p in projects {
         let shown = if !home.is_empty() && p.path.starts_with("$home/") { "~${p.path[home.len()..p.path.len()]}" } else { p.path.clone() }
         out.push(Item {
             id: "project:t3:${p.id}"
